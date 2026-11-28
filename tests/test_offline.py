@@ -193,3 +193,54 @@ def test_als_extract_midi_tool(als):
     assert len(out["clips"][0]["notes"]) == 2
     with pytest.raises(ValueError, match="No track at index"):
         offline.inspect_als(als, view="midi", track_index=9)
+
+
+def test_als_extracts_live12_vst3_vst2_au_and_m4l_device_names(tmp_path):
+    xml = """<Ableton Creator="Ableton Live 12.4.16" MinorVersion="12.0_12402"><LiveSet>
+      <Tracks>
+        <MidiTrack>
+          <Name><EffectiveName Value="Drums"/></Name>
+          <DeviceChain><DeviceChain><Devices>
+            <PluginDevice>
+              <UserName Value=""/>
+              <PluginDesc>
+                <Vst3PluginInfo>
+                  <Preset><Vst3Preset><Name Value=""/></Vst3Preset></Preset>
+                  <Name Value="Ghz Vulf Compressor 3"/>
+                </Vst3PluginInfo>
+              </PluginDesc>
+            </PluginDevice>
+            <PluginDevice>
+              <UserName Value=""/>
+              <PluginDesc>
+                <VstPluginInfo><PlugName Value="Serum"/></VstPluginInfo>
+              </PluginDesc>
+            </PluginDevice>
+            <AuPluginDevice>
+              <UserName Value=""/>
+              <PluginDesc>
+                <AuPluginInfo><Name Value="SketchCassette II"/></AuPluginInfo>
+              </PluginDesc>
+            </AuPluginDevice>
+            <MxDeviceAudioEffect>
+              <UserName Value=""/>
+              <PatchRef><FileRef><Name Value="LFO.amxd"/></FileRef></PatchRef>
+            </MxDeviceAudioEffect>
+          </Devices></DeviceChain></DeviceChain>
+        </MidiTrack>
+      </Tracks>
+    </LiveSet></Ableton>"""
+    als_path = _write_als(tmp_path, xml, "plugins.als")
+    summary = offline.inspect_als(als_path, view="summary", refresh=True)
+    assert summary["tracks"][0]["devices"] == [
+        "Ghz Vulf Compressor 3",
+        "Serum",
+        "SketchCassette II",
+        "LFO",
+    ]
+    from ableton_live_mcp.tools._als_parse import _load
+
+    raw, err = _load(als_path, include_notes=False, refresh=True)
+    assert err is None
+    formats = [d.get("plugin_format") for d in raw["tracks"][0]["devices"]]
+    assert formats == ["vst3", "vst2", "au", None]

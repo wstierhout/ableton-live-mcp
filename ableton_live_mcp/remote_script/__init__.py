@@ -150,23 +150,128 @@ def _fits_receipt(value, byte_limit=65536, node_limit=1024):
     return visit(value, 0)
 
 
-def _display_number(text):
-    # Live and plug-ins can render minus/infinity with Unicode characters.
-    text = str(text).replace("\u2212", "-").replace("\u221e", "inf")
-    match = re.fullmatch(r"\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+|inf))\s*(Hz|kHz|ms|s|dB|%)\s*", text, re.I)
+_INFINITY_UNITS = ("db", "dbfs", "dbu", ":1")
+_PAN_CENTER_LABELS = ("c", "center", "centre")
+_PLUGIN_FORMAT_RANK = {"vst3": 0, "vst2": 1, "au": 2}
+
+
+def _plugin_format_from_uri(uri):
+    """Infer third-party plugin format from a Live browser URI, or None."""
+    if not isinstance(uri, str) or not uri:
+        return None
+    low = uri.lower()
+    if "#vst3:" in low or low.startswith("vst3:") or "vst3/" in low:
+        return "vst3"
+    if (
+        "#vst2:" in low
+        or "#vst:" in low
+        or "#vst%20" in low
+        or low.startswith("vst2:")
+        or low.startswith("vst:")
+    ):
+        return "vst2"
+    if (
+        "#auv2:" in low
+        or "#auv3:" in low
+        or "#au:" in low
+        or "#audiounits:" in low
+        or "#audio%20units:" in low
+        or low.startswith("au:")
+    ):
+        return "au"
+    return None
+
+
+def _plugin_format_from_device(device):
+    """Infer plugin format label from a Live Device's class_name, or None."""
+    cls = getattr(device, "class_name", None)
+    if cls == "AuPluginDevice":
+        return "au"
+    if cls == "Vst3PluginDevice":
+        return "vst3"
+    if cls == "VstPluginDevice":
+        return "vst2"
+    if cls == "PluginDevice":
+        return "vst"
+    return None
+
+
+def _display_number(text, pan_unit=None):
+    # Live and third-party plug-ins use Unicode minus, infinity, and multiply signs.
+    raw = str(text).strip()
+    norm = raw.replace("\u2212", "-").replace("\u221e", "inf").replace("\u00d7", "x")
+    if pan_unit is not None and (
+        norm.casefold() in _PAN_CENTER_LABELS or norm in ("0", "0%", "0.0", "0.0%")
+    ):
+        return 0.0, pan_unit
+    pan_match = re.fullmatch(r"(\d+(?:\.\d*)?|\.\d+)\s*(%?)\s*([LR])", norm, re.I)
+    if pan_match:
+        value = float(pan_match.group(1))
+        if not math.isfinite(value):
+            raise ValueError("Display value must be finite")
+        unit = "pan%" if pan_match.group(2) else "pan"
+        return (-value if pan_match.group(3).upper() == "L" else value), unit
+    match = re.fullmatch(
+        r"([+-]?(?:\d+(?:\.\d*)?|\.\d+|inf|oo))\s*([a-zA-Z%°µμ:][a-zA-Z0-9%°µμ/:\s.-]*?)",
+        norm,
+        re.I,
+    )
     if not match:
-        raise ValueError("Use a native number, exact enum label, or Hz/kHz/ms/s/dB/% display text")
-    token, unit = match.group(1), match.group(2).lower()
-    value = float(token)
-    explicit_infinity = token.lstrip("+-").lower() == "inf"
+        raise ValueError("Use a native number, exact enum label, or display text with units")
+    token, raw_unit = match.group(1), match.group(2)
+    unit = re.sub(r"\s+", " ", raw_unit.strip()).lower()
+    unit = re.sub(r"\s*([:/])\s*", r"\1", unit)
+    low_token = token.lower()
+    bare_token = low_token.lstrip("+-")
+    explicit_infinity = bare_token in ("inf", "oo")
+    if explicit_infinity:
+        if unit not in _INFINITY_UNITS:
+            raise ValueError("Display value must be finite, except explicit +/-inf dB or ratio endpoints")
+        value = -math.inf if low_token.startswith("-") else math.inf
+    else:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("Display value must be finite, except explicit +/-inf dB or ratio endpoints")
     if unit == "khz":
-        value, unit = value * 1000, "hz"
+        value, unit = value * 1000.0, "hz"
     elif unit == "s":
-        value, unit = value * 1000, "ms"
-    # Infinity represents a displayed gain endpoint, never numeric overflow.
-    if not math.isfinite(value) and not (explicit_infinity and unit == "db"):
-        raise ValueError("Display value must be finite, except explicit +/-inf dB endpoints")
+        value, unit = value * 1000.0, "ms"
+    elif unit in ("us", "\u00b5s", "\u03bcs"):
+        value, unit = value / 1000.0, "ms"
     return value, unit
+
+
+def _resolve_continuous_label(param, low, high, requested):
+    """Check unique endpoint/midpoint label matches or pan center on a continuous param."""
+    needle = requested.strip().casefold()
+    mid = low / 2.0 + high / 2.0
+    probes = [(low, None), (mid, None), (high, None)] if high > low else [(low, None)]
+    matched = []
+    parsed_ends = {}
+    for idx, (pos, _) in enumerate(probes):
+        try:
+            text = str(param.str_for_value(pos))
+        except Exception:
+            continue
+        if text.strip().casefold() == needle:
+            matched.append(pos)
+        if idx in (0, len(probes) - 1):
+            try:
+                parsed_ends[idx] = _display_number(text)
+            except (ValueError, TypeError):
+                pass
+    if len(matched) == 1:
+        return matched[0], None
+    if len(matched) > 1:
+        raise ValueError("Display label is missing or ambiguous; use a native value")
+    # Bipolar pan center ('C' / 'Center') on asymmetric pan ranges where midpoint != C.
+    if needle in _PAN_CENTER_LABELS and len(parsed_ends) == 2:
+        units = {u for _, u in parsed_ends.values()}
+        if len(units) == 1:
+            pan_unit = next(iter(units))
+            if pan_unit in ("pan", "pan%"):
+                return None, pan_unit
+    return None, None
 
 
 def _parameter_value(param, requested):
@@ -207,22 +312,72 @@ def _parameter_value(param, requested):
         if param.is_quantized:
             clamped = max(low, min(high, math.floor(clamped + 0.5)))
         return clamped, "clamped or quantized to native range" if clamped != raw else None
-    target, unit = _display_number(requested)
-    def displayed(raw):
+    try:
+        target, unit = _display_number(requested)
+    except ValueError as parse_exc:
+        exact, pan_unit = _resolve_continuous_label(param, low, high, requested)
+        if exact is not None:
+            return exact, None
+        if pan_unit is not None:
+            target, unit = 0.0, pan_unit
+        else:
+            raise parse_exc
+    pan_unit = unit if unit in ("pan", "pan%") else None
+
+    def try_displayed(raw):
         try:
-            return _display_number(param.str_for_value(raw))
+            return _display_number(param.str_for_value(raw), pan_unit=pan_unit)
         except (ValueError, TypeError):
-            raise ValueError("This parameter's display has no supported unit; use a native numeric value. No change made")
-    samples, candidates = [], []
-    for i in range(9):
-        fraction = i / 8
-        raw = low * (1 - fraction) + high * fraction
-        display, found_unit = displayed(raw)
-        if found_unit != unit:
+            return None
+
+    probe_raws = [low * (1 - i / 8.0) + high * (i / 8.0) for i in range(9)]
+    probe_vals = [try_displayed(r) for r in probe_raws]
+    valid_indices = [i for i, item in enumerate(probe_vals) if item is not None]
+    if not valid_indices:
+        raise ValueError("This parameter's display has no supported unit; use a native numeric value. No change made")
+    for idx in valid_indices:
+        if probe_vals[idx][1] != unit:
             raise ValueError("Requested unit does not match this parameter")
-        samples.append(display)
-        if math.isfinite(display) and math.isfinite(target):
-            candidates.append((abs(display - target), raw))
+    first_idx, last_idx = valid_indices[0], valid_indices[-1]
+    if valid_indices != list(range(first_idx, last_idx + 1)) or len(valid_indices) < 2:
+        raise ValueError("Display mapping is not monotonic; use a native numeric value")
+    # If an outer boundary is a non-numeric sentinel (e.g. 'Off' at 0.0 or 'Hold' at 1.0),
+    # narrow inward up to 8 probes so values close to the numeric edge remain reachable.
+    search_low, search_high = probe_raws[first_idx], probe_raws[last_idx]
+    low_sample, high_sample = probe_vals[first_idx][0], probe_vals[last_idx][0]
+    sentinel_trimmed = False
+    if first_idx > 0:
+        sentinel_trimmed = True
+        bad_pos, good_pos = probe_raws[first_idx - 1], search_low
+        for _ in range(8):
+            mid = bad_pos / 2.0 + good_pos / 2.0
+            parsed = try_displayed(mid)
+            if parsed is not None and parsed[1] == unit:
+                good_pos, low_sample = mid, parsed[0]
+            else:
+                bad_pos = mid
+        search_low = good_pos
+    if last_idx < 8:
+        sentinel_trimmed = True
+        good_pos, bad_pos = search_high, probe_raws[last_idx + 1]
+        for _ in range(8):
+            mid = good_pos / 2.0 + bad_pos / 2.0
+            parsed = try_displayed(mid)
+            if parsed is not None and parsed[1] == unit:
+                good_pos, high_sample = mid, parsed[0]
+            else:
+                bad_pos = mid
+        search_high = good_pos
+
+    samples = [probe_vals[i][0] for i in valid_indices]
+    if sentinel_trimmed:
+        samples[0] = low_sample
+        samples[-1] = high_sample
+    sample_raws = [probe_raws[i] for i in valid_indices]
+    if sentinel_trimmed:
+        sample_raws[0] = search_low
+        sample_raws[-1] = search_high
+
     ascending = samples[-1] > samples[0]
     if samples[-1] == samples[0] or any(
         (b < a if ascending else b > a) for a, b in zip(samples, samples[1:])
@@ -230,16 +385,25 @@ def _parameter_value(param, requested):
         raise ValueError("Display mapping is not monotonic; use a native numeric value")
     if math.isinf(target):
         if target == samples[0]:
-            return low, None
+            return sample_raws[0], None
         if target == samples[-1]:
-            return high, None
+            return sample_raws[-1], None
         raise ValueError("Neither end of this parameter's range displays that value")
     if not min(samples) <= target <= max(samples):
         raise ValueError("Display value is outside the parameter range; no change made")
+    candidates = [
+        (abs(val - target), raw)
+        for val, raw in zip(samples, sample_raws)
+        if math.isfinite(val) and math.isfinite(target)
+    ]
+    lo, hi = search_low, search_high
     lower_display, upper_display = samples[0], samples[-1]
     for _ in range(32):
-        raw = low / 2 + high / 2
-        display, found_unit = displayed(raw)
+        raw = lo / 2.0 + hi / 2.0
+        parsed = try_displayed(raw)
+        if parsed is None:
+            raise ValueError("Display mapping is not monotonic; use a native numeric value")
+        display, found_unit = parsed
         if found_unit != unit:
             raise ValueError("Display unit changes across the range; use a native value")
         if not min(lower_display, upper_display) <= display <= max(lower_display, upper_display):
@@ -247,10 +411,10 @@ def _parameter_value(param, requested):
         if math.isfinite(display):
             candidates.append((abs(display - target), raw))
         if (display < target) == ascending:
-            low, lower_display = raw, display
+            lo, lower_display = raw, display
         else:
-            high, upper_display = raw, display
-    error, raw = min(candidates) if candidates else (math.inf, low)
+            hi, upper_display = raw, display
+    error, raw = min(candidates) if candidates else (math.inf, lo)
     if error > max(abs(target) * 0.005, 0.01):
         raise ValueError("Cannot resolve requested display value reliably; use a native value")
     return raw, "display conversion is approximate; check returned display"
@@ -1737,6 +1901,8 @@ class AbletonMCP(ControlSurface):
             raise CommandFailure(str(exc), {"may_have_applied": False})
         return self._apply_device_parameter(device, parameter, value)
 
+    _DISPLAY_BOUNDS_LIMIT = 128
+
     def _get_device_parameters(self, track_index, device_index, track_type="track", query=None,
                                chain_index=None, chain_device_index=None):
         if (chain_index is None) != (chain_device_index is None):
@@ -1748,11 +1914,14 @@ class AbletonMCP(ControlSurface):
         else:
             device = self._get_device(track_index, device_index, track_type)
         needle = query.strip().lower() if isinstance(query, str) and query.strip() else None
-        all_params = device.parameters
+        all_params = list(device.parameters)
+        matched = [
+            (i, p) for i, p in enumerate(all_params)
+            if not needle or needle in p.name.lower()
+        ]
+        include_bounds = len(matched) <= self._DISPLAY_BOUNDS_LIMIT
         params = []
-        for i, p in enumerate(all_params):
-            if needle and needle not in p.name.lower():
-                continue
+        for i, p in matched:
             entry = {"index": i, "name": p.name, "value": p.value,
                      "min": p.min, "max": p.max,
                      "is_quantized": p.is_quantized, "is_enabled": p.is_enabled,
@@ -1766,9 +1935,30 @@ class AbletonMCP(ControlSurface):
                 entry["display"] = p.str_for_value(p.value)
             except Exception:
                 pass
+            if include_bounds and not p.is_quantized:
+                try:
+                    entry["display_min"] = p.str_for_value(p.min)
+                except Exception:
+                    pass
+                try:
+                    entry["display_max"] = p.str_for_value(p.max)
+                except Exception:
+                    pass
             params.append(entry)
         result = {"device": device.name, "parameter_count": len(params),
                   "total_parameter_count": len(all_params), "parameters": params}
+        class_name = getattr(device, "class_name", None)
+        if class_name:
+            result["class_name"] = class_name
+        plugin_format = _plugin_format_from_device(device)
+        if plugin_format:
+            result["plugin_format"] = plugin_format
+            if len(all_params) <= 1:
+                result["hint"] = (
+                    "Only Device On is exposed. Plugins with >64 parameters require Live's "
+                    "Configure mode (click Configure on the plugin device header and touch "
+                    "controls) to expose parameters to the Live API."
+                )
         if chain_index is not None:
             result["chain_index"] = chain_index
             result["chain_device_index"] = chain_device_index
@@ -2128,12 +2318,44 @@ class AbletonMCP(ControlSurface):
                 "denominator": self._song.signature_denominator}
 
     def _set_loop(self, start, length, enabled):
-        start, length, enabled = float(start), float(length), bool(enabled)
-        if not math.isfinite(start) or start < 0 or not math.isfinite(length) or length <= 0:
-            raise ValueError("start must be finite >= 0 and length must be finite > 0")
-        self._song.loop_start = start
-        self._song.loop_length = length
-        self._song.loop = enabled
+        try:
+            start, length, enabled = float(start), float(length), bool(enabled)
+            if not math.isfinite(start) or start < 0 or not math.isfinite(length) or length <= 0:
+                raise ValueError("start must be finite >= 0 and length must be finite > 0")
+        except Exception as exc:
+            raise CommandFailure(str(exc), {"may_have_applied": False})
+        prev = {
+            "loop_start": self._safe_song_property("loop_start", float, None),
+            "loop_length": self._safe_song_property("loop_length", float, None),
+            "loop": self._safe_song_property("loop", bool, None),
+        }
+        # Shrink loop_length before moving loop_start forward so intermediate
+        # loop_start + loop_length never exceeds song_length; conversely move
+        # loop_start first when keeping or growing loop_length.
+        if prev["loop_length"] is not None and length < prev["loop_length"]:
+            steps = [("loop_length", length), ("loop_start", start), ("loop", enabled)]
+        else:
+            steps = [("loop_start", start), ("loop_length", length), ("loop", enabled)]
+        applied = []
+        try:
+            for attr, val in steps:
+                setattr(self._song, attr, val)
+                applied.append(attr)
+        except Exception as exc:
+            restored = True
+            for attr in reversed(applied):
+                old_val = prev.get(attr)
+                if old_val is None:
+                    restored = False
+                    continue
+                try:
+                    setattr(self._song, attr, old_val)
+                except Exception:
+                    restored = False
+            raise CommandFailure(
+                str(exc),
+                {"may_have_applied": bool(applied) and not restored},
+            )
         if getattr(self, "_batch_call", False):
             return {"loop_start": float(self._song.loop_start),
                     "loop_length": float(self._song.loop_length),
@@ -2631,13 +2853,31 @@ class AbletonMCP(ControlSurface):
             for name, uri, is_device, item in root_matches:
                 if item is not None:
                     self._cache_browser_item(item)
-                matches.append({"name": name, "uri": uri, "is_device": is_device})
+                match = {"name": name, "uri": uri, "is_device": is_device}
+                fmt = _plugin_format_from_uri(uri)
+                if fmt is not None:
+                    match["format"] = fmt
+                matches.append(match)
             if hit_limit:
                 reasons.add("result_limit")
                 break
 
+        def _rank_plugin_matches(items):
+            plugin_slots = [i for i, m in enumerate(items) if "format" in m]
+            if len(plugin_slots) <= 1:
+                return items
+            ranked = sorted(
+                (items[i] for i in plugin_slots),
+                key=lambda m: _PLUGIN_FORMAT_RANK.get(m.get("format"), 3),
+            )
+            ordered = list(items)
+            for slot, entry in zip(plugin_slots, ranked):
+                ordered[slot] = entry
+            return ordered
+
         if not uncached_roots or "result_limit" in reasons:
-            return {"query": query, "match_count": len(matches), "matches": matches,
+            ordered = _rank_plugin_matches(matches)
+            return {"query": query, "match_count": len(ordered), "matches": ordered,
                     "visited": cached_visited, "partial": bool(reasons),
                     "limit_reasons": sorted(reasons), "requested_max_results": requested_limit,
                     "max_results": max_results, "cached": True}
@@ -2661,7 +2901,8 @@ class AbletonMCP(ControlSurface):
                 finish(error=ConnectionError("AbletonMCP disconnected"))
 
             def report():
-                return {"query": query, "match_count": len(matches), "matches": matches,
+                ordered = _rank_plugin_matches(matches)
+                return {"query": query, "match_count": len(ordered), "matches": ordered,
                         "visited": cached_visited + fresh_visited[0], "partial": bool(reasons),
                         "limit_reasons": sorted(reasons), "requested_max_results": requested_limit,
                         "max_results": max_results, "cached": False}
@@ -2703,9 +2944,14 @@ class AbletonMCP(ControlSurface):
                                         (child_lower, child_name, child_uri, child_is_device, child)
                                     )
                                     if query_lower in child_lower:
-                                        matches.append({"name": child_name,
-                                                        "uri": self._cache_browser_item(child),
-                                                        "is_device": child_is_device})
+                                        cached_uri = self._cache_browser_item(child)
+                                        match = {"name": child_name,
+                                                 "uri": cached_uri,
+                                                 "is_device": child_is_device}
+                                        fmt = _plugin_format_from_uri(cached_uri)
+                                        if fmt is not None:
+                                            match["format"] = fmt
+                                        matches.append(match)
                                 if depth < 0 or child.is_folder:
                                     if depth >= 8:
                                         st["clean"] = False
@@ -2718,10 +2964,18 @@ class AbletonMCP(ControlSurface):
                         if stack:
                             active.append((root_name, stack))
                         elif st["clean"]:
+                            cached_items = st["items"]
+                            if root_name == "plugins":
+                                cached_items = sorted(
+                                    cached_items,
+                                    key=lambda entry: _PLUGIN_FORMAT_RANK.get(
+                                        _plugin_format_from_uri(entry[2]), 3
+                                    ),
+                                )
                             index_cache[root_name] = {
                                 "ts": time.monotonic(),
                                 "root_sig": st["root_sig"],
-                                "items": st["items"],
+                                "items": cached_items,
                                 "visited": st["visited"],
                             }
                     if active and time.monotonic() >= deadline:
@@ -3606,6 +3860,7 @@ class AbletonMCP(ControlSurface):
         return {
             "device": device.name,
             "class_name": getattr(device, "class_name", None),
+            "plugin_format": _plugin_format_from_device(device),
             "selected_preset_index": selected,
             "selected_preset_name": selected_name,
             "preset_count": len(presets),

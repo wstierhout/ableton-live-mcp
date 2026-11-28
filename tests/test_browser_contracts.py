@@ -235,3 +235,47 @@ def test_refresh_evicts_stale_index_and_fresh_budget_isolated(library, bridge):
     bridge._BROWSER_NODE_LIMIT = 2
     found = bridge.dispatch({"type": "search_browser", "params": {"query": "Lead"}})["result"]
     assert found["match_count"] == 1 and found["matches"][0]["uri"] == "inst:lead"
+
+
+def test_search_browser_tags_plugin_formats_and_ranks_vst3_before_au(library, bridge):
+    # Live lists AUv2 alphabetically before VST2 and VST3 under Plug-Ins.
+    library.plugins = item(
+        "Plug-Ins",
+        [
+            item(
+                "AUv2",
+                [item("Ghz Vulf Compressor 3", uri="query:Plugins#AUv2:Goodhertz:Vulf")],
+            ),
+            item(
+                "VST2",
+                [item("Ghz Vulf Compressor 3", uri="query:Plugins#VST:Goodhertz:Vulf")],
+            ),
+            item(
+                "VST3",
+                [item("Ghz Vulf Compressor 3", uri="query:Plugins#VST3:Goodhertz:Vulf")],
+            ),
+        ],
+    )
+    # Cold search ranks VST3 -> VST2 -> AU and attaches format tags.
+    cold = bridge.dispatch(
+        {"type": "search_browser", "params": {"query": "Vulf", "category": "plugins"}}
+    )["result"]
+    assert [m["format"] for m in cold["matches"]] == ["vst3", "vst2", "au"]
+    # Cached search preserves VST3-first even when max_results=1.
+    cached_one = bridge.dispatch(
+        {
+            "type": "search_browser",
+            "params": {"query": "Vulf", "category": "plugins", "max_results": 1},
+        }
+    )["result"]
+    assert cached_one["cached"] is True
+    assert cached_one["matches"][0]["format"] == "vst3"
+
+    # Mixed search across native roots + plugins keeps native positions intact.
+    library.drums = item("Drums", [item("Vulf Drum Kit", uri="query:Drums#Vulf")])
+    mixed = bridge.dispatch(
+        {"type": "search_browser", "params": {"query": "Vulf", "refresh": True}}
+    )["result"]
+    assert mixed["matches"][0]["uri"] == "query:Drums#Vulf"
+    assert "format" not in mixed["matches"][0]
+    assert [m["format"] for m in mixed["matches"][1:]] == ["vst3", "vst2", "au"]

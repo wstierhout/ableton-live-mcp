@@ -1399,3 +1399,68 @@ def test_chain_device_parameters_and_parameter_error_hints(bridge, bridge_connec
     loc_err = bridge.dispatch({"type": "create_locator", "params": {"time": 16.0, "name": "Drop"}})
     assert loc_err["status"] == "error" and loc_err["details"]["may_have_applied"] is False
     bridge._song.is_playing = False
+
+
+def test_set_loop_orders_writes_within_song_length_and_rolls_back_on_error(bridge):
+    song = bridge._song
+
+    class BoundedLoopSong:
+        def __init__(self, song_length=232.0):
+            self.song_length = song_length
+            self._loop_start = 0.0
+            self._loop_length = 208.0
+            self._loop = True
+
+        @property
+        def loop_start(self):
+            return self._loop_start
+
+        @loop_start.setter
+        def loop_start(self, v):
+            if v + self._loop_length > self.song_length:
+                raise RuntimeError("Cannot set the Loopstart behind the Songlength")
+            self._loop_start = v
+
+        @property
+        def loop_length(self):
+            return self._loop_length
+
+        @loop_length.setter
+        def loop_length(self, v):
+            if self._loop_start + v > self.song_length:
+                raise RuntimeError("Cannot set the Looplength behind the Songlength")
+            self._loop_length = v
+
+        @property
+        def loop(self):
+            return self._loop
+
+        @loop.setter
+        def loop(self, v):
+            self._loop = v
+
+    bounded = BoundedLoopSong()
+    bridge._song = bounded
+    try:
+        # Moving forward while shrinking (0, 208) -> (144, 8) shrinks length first.
+        fwd = bridge.dispatch(
+            {"type": "set_loop", "params": {"start": 144.0, "length": 8.0, "enabled": True}}
+        )
+        assert fwd["status"] == "success", fwd
+        assert (bounded.loop_start, bounded.loop_length, bounded.loop) == (144.0, 8.0, True)
+
+        # Moving backward while expanding (144, 8) -> (0, 208) moves start first.
+        back = bridge.dispatch(
+            {"type": "set_loop", "params": {"start": 0.0, "length": 208.0, "enabled": False}}
+        )
+        assert back["status"] == "success", back
+        assert (bounded.loop_start, bounded.loop_length, bounded.loop) == (0.0, 208.0, False)
+
+        # Genuinely out-of-bounds loop rolls back cleanly and reports may_have_applied=False.
+        oob = bridge.dispatch(
+            {"type": "set_loop", "params": {"start": 240.0, "length": 8.0, "enabled": True}}
+        )
+        assert oob["status"] == "error" and oob["details"]["may_have_applied"] is False
+        assert (bounded.loop_start, bounded.loop_length, bounded.loop) == (0.0, 208.0, False)
+    finally:
+        bridge._song = song

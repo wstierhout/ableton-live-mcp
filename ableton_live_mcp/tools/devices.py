@@ -83,10 +83,12 @@ def get_device_parameters(
 ) -> dict:
     """List parameters of a device on a track, return, Master, or inside a rack chain.
 
-    Returns real indices, names, native values/ranges, and display strings. Pass
-    `query` (e.g. 'filter', 'glide', 'gain') on large synths to filter by name.
-    Pass `chain_index` + `chain_device_index` (from get_rack_info) to inspect a
-    device inside a rack chain. `track_index` is ignored when `track_type='master'`."""
+    Returns real indices, names, native values/ranges, display strings (plus
+    display_min/display_max on <=128 continuous params), and plugin_format when
+    applicable. Pass `query` (e.g. 'filter', 'glide', 'gain') on large synths to
+    filter by name. Pass `chain_index` + `chain_device_index` (from get_rack_info)
+    to inspect a device inside a rack chain. `track_index` is ignored when
+    `track_type='master'`."""
     if (chain_index is None) != (chain_device_index is None):
         raise ValueError("Pass both chain_index and chain_device_index to inspect a chain device")
     conn = get_ableton_connection()
@@ -134,9 +136,10 @@ def set_device_parameter(
     """Set a parameter on a track, return, Master, or nested rack-chain device.
 
     Read get_device_parameters first. Numbers use native ranges (clamped);
-    strings use display units ('250 Hz', '-3 dB', '90 ms') or exact enum labels.
-    Pass `chain_index` + `chain_device_index` from get_rack_info for nested rack
-    devices. `track_index` is ignored when `track_type='master'`."""
+    strings accept display units ('250 Hz', '-3 dB', '90 ms', '0.3 x', '4:1',
+    '25L', 'C', '-12 st') or exact labels ('Off', enum items). Pass `chain_index`
+    + `chain_device_index` from get_rack_info for nested rack devices.
+    `track_index` is ignored when `track_type='master'`."""
     if (chain_index is None) != (chain_device_index is None):
         raise ValueError("Pass both chain_index and chain_device_index to target a chain device")
     conn = get_ableton_connection()

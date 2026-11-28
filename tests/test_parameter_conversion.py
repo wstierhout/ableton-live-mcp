@@ -257,3 +257,162 @@ def test_ambiguous_label_is_rejected_at_every_location_before_any_write(bridge, 
     assert response["status"] == "error"
     assert "ambiguous" in response["message"]
     assert param.writes == []
+
+
+def test_generic_third_party_display_units_resolve_without_writes(bridge_module):
+    # Log multiplier (e.g. Goodhertz / JUCE '0.3 x' or '0.3×')
+    mult = Parameter(0.0, 1.0, lambda v: f"{0.1 * (80.0**v):.2f} x")
+    native, _ = bridge_module._parameter_value(mult, "0.3 x")
+    assert 0.1 * (80.0**native) == pytest.approx(0.3, abs=0.01)
+    native_mul, _ = bridge_module._parameter_value(mult, "2.0\u00d7")
+    assert 0.1 * (80.0**native_mul) == pytest.approx(2.0, abs=0.02)
+
+    # Compressor ratio including inf:1 / ∞:1 / oo:1 endpoints
+    ratio = Parameter(0.0, 1.0, lambda v: "\u221e:1" if v >= 1.0 else f"{1.0 + 19.0 * v:.2f} : 1")
+    r_val, _ = bridge_module._parameter_value(ratio, "4:1")
+    assert 1.0 + 19.0 * r_val == pytest.approx(4.0, abs=0.05)
+    assert bridge_module._parameter_value(ratio, "inf:1") == (1.0, None)
+    assert bridge_module._parameter_value(ratio, "oo:1") == (1.0, None)
+
+    # Multi-decade time knob crossing us -> ms -> s on one curve
+    def time_disp(v):
+        ms = 0.05 * (40000.0**v)  # 50 us -> 2000 ms (2.0 s)
+        if ms < 1.0:
+            return f"{ms * 1000:.1f} \u00b5s"
+        if ms >= 1000.0:
+            return f"{ms / 1000:.3f} s"
+        return f"{ms:.2f} ms"
+
+    attack = Parameter(0.0, 1.0, time_disp)
+    for req, want_ms in [("250 us", 0.25), ("20 ms", 20.0), ("1.5 s", 1500.0)]:
+        pos, _ = bridge_module._parameter_value(attack, req)
+        assert 0.05 * (40000.0**pos) == pytest.approx(want_ms, rel=0.01)
+
+    # Pitch, slope, phase angle, BPM, and -oo dB
+    semi = Parameter(-1.0, 1.0, lambda v: f"{v * 24.0:+.1f} st")
+    semi_pos = bridge_module._parameter_value(semi, "-12 st")[0]
+    assert semi_pos * 24.0 == pytest.approx(-12.0, abs=0.06)
+    assert semi.str_for_value(semi_pos) == "-12.0 st"
+    angle = Parameter(0.0, 1.0, lambda v: f"{v * 360.0:.1f}\u00b0")
+    assert bridge_module._parameter_value(angle, "180\u00b0")[0] == pytest.approx(0.5, abs=0.002)
+    slope = Parameter(0.0, 1.0, lambda v: f"{6.0 + 42.0 * v:.1f} dB/oct")
+    assert bridge_module._parameter_value(slope, "24 dB/oct")[0] == pytest.approx(
+        18.0 / 42.0, abs=0.003
+    )
+    assert bridge_module._parameter_value(gain(unicode=True), "-oo dB") == (-1, None)
+
+    # Raw unitless AU float display rejects unit requests cleanly
+    au_raw = Parameter(0.0, 1.0, lambda v: f"{v:.2f}")
+    with pytest.raises(ValueError, match="no supported unit"):
+        bridge_module._parameter_value(au_raw, "0.3 x")
+    assert mult.writes == ratio.writes == attack.writes == au_raw.writes == []
+
+
+def test_bipolar_pan_and_sentinel_endpoints_resolve_without_writes(bridge_module):
+    # Standard Live / JUCE pan: 50L .. C .. 50R
+    def pan_disp(v):
+        amt = round(abs(v) * 50.0, 1)
+        if amt < 0.05:
+            return "C"
+        return f"{amt:.1f}L" if v < 0 else f"{amt:.1f}R"
+
+    pan = Parameter(-1.0, 1.0, pan_disp)
+    assert bridge_module._parameter_value(pan, "25L")[0] == pytest.approx(-0.5, abs=0.005)
+    assert bridge_module._parameter_value(pan, "25R")[0] == pytest.approx(0.5, abs=0.005)
+    assert bridge_module._parameter_value(pan, "C") == (0.0, None)
+    with pytest.raises(ValueError, match="unit does not match"):
+        bridge_module._parameter_value(pan, "50%L")
+
+    # Asymmetric pan where C is not at the midpoint
+    asym = Parameter(
+        0.0,
+        1.0,
+        lambda v: (
+            "C"
+            if abs(v - 0.3) < 0.005
+            else (f"{(0.3 - v) * 100:.1f}%L" if v < 0.3 else f"{(v - 0.3) * 100:.1f}%R")
+        ),
+    )
+    assert bridge_module._parameter_value(asym, "Center")[0] == pytest.approx(0.3, abs=0.01)
+
+    # Non-numeric outer sentinel ('Off' at 0.0, numeric 10..2000 ms above 0.0)
+    predelay = Parameter(0.0, 1.0, lambda v: "Off" if v <= 0.001 else f"{10.0 + 1990.0 * v:.1f} ms")
+    assert bridge_module._parameter_value(predelay, "Off") == (0.0, None)
+    assert bridge_module._parameter_value(predelay, "25 ms")[0] == pytest.approx(
+        15.0 / 1990.0, abs=0.004
+    )
+    assert bridge_module._parameter_value(predelay, "500 ms")[0] == pytest.approx(
+        490.0 / 1990.0, abs=0.004
+    )
+
+    # Tempo fraction '1/8' must not misparse as 1 with unit '/8'
+    sync = Parameter(0.0, 1.0, lambda v: "1/8" if v <= 0.0 else "1/4")
+    assert bridge_module._parameter_value(sync, "1/8") == (0.0, None)
+    with pytest.raises(ValueError):
+        bridge_module._parameter_value(sync, "1/16")
+
+    # Mid-range non-numeric hole still fails safely
+    hole = Parameter(0.0, 1.0, lambda v: "Off" if 0.4 < v < 0.6 else f"{v * 100:.1f} ms")
+    with pytest.raises(ValueError, match="not monotonic"):
+        bridge_module._parameter_value(hole, "20 ms")
+    assert pan.writes == predelay.writes == sync.writes == hole.writes == []
+
+
+def test_device_parameters_include_bounds_format_and_configure_hint(bridge):
+    # VST3-style plugin exposes display_min/display_max + plugin_format
+    p_on = enum(["Off", "On"])
+    p_on.name = "Device On"
+    p_on.value_items = ["Off", "On"]
+    p_gain = Parameter(0.0, 1.0, lambda v: f"{-24.0 + 36.0 * v:.1f} dB")
+    p_gain.name = "Output Gain"
+    p_gain._value = 2.0 / 3.0
+
+    vst = SimpleNamespace(
+        name="Vulf",
+        class_name="PluginDevice",
+        parameters=[p_on, p_gain],
+        presets=["Default"],
+        selected_preset_index=0,
+        is_editor_open=False,
+    )
+    au_unconfigured = SimpleNamespace(name="Serum", class_name="AuPluginDevice", parameters=[p_on])
+    huge_params = [Parameter(0.0, 1.0, lambda v: f"{v * 100:.0f} %") for _ in range(140)]
+    for idx, p in enumerate(huge_params):
+        p.name = f"Macro {idx}"
+    huge = SimpleNamespace(name="Omnisphere", class_name="PluginDevice", parameters=huge_params)
+
+    bridge._song.tracks = [SimpleNamespace(devices=[vst, au_unconfigured, huge])]
+
+    vst_res = bridge.dispatch(
+        {"type": "get_device_parameters", "params": {"track_index": 0, "device_index": 0}}
+    )["result"]
+    assert vst_res["class_name"] == "PluginDevice" and vst_res["plugin_format"] == "vst"
+    assert "display_min" not in vst_res["parameters"][0]  # quantized enum skips min/max
+    assert vst_res["parameters"][1]["display_min"] == "-24.0 dB"
+    assert vst_res["parameters"][1]["display_max"] == "12.0 dB"
+    assert "hint" not in vst_res
+
+    info = bridge.dispatch(
+        {"type": "get_plugin_info", "params": {"track_index": 0, "device_index": 0}}
+    )["result"]
+    assert info["plugin_format"] == "vst"
+
+    unconf = bridge.dispatch(
+        {"type": "get_device_parameters", "params": {"track_index": 0, "device_index": 1}}
+    )["result"]
+    assert unconf["plugin_format"] == "au" and "Configure" in unconf["hint"]
+
+    # Unfiltered >128 params omits display_min/display_max to protect Live's main thread;
+    # filtered query (<=128) includes them.
+    huge_all = bridge.dispatch(
+        {"type": "get_device_parameters", "params": {"track_index": 0, "device_index": 2}}
+    )["result"]
+    assert "display_min" not in huge_all["parameters"][0]
+    huge_q = bridge.dispatch(
+        {
+            "type": "get_device_parameters",
+            "params": {"track_index": 0, "device_index": 2, "query": "Macro 10"},
+        }
+    )["result"]
+    assert huge_q["parameters"][0]["display_min"] == "0 %"
+    assert huge_q["parameters"][0]["display_max"] == "100 %"

@@ -42,8 +42,9 @@ def search_browser(
 ) -> dict:
     """Search Ableton's browser by display name (case-insensitive substring).
 
-    Returns loadable items with URIs for load_browser_item. Completed roots are
-    cached in memory for ~2 minutes; pass `refresh=true` after installing new
+    Returns loadable items with URIs for load_browser_item; plugin matches carry
+    `format` ('vst3'/'vst2'/'au') and rank VST3 before VST2/AU. Completed roots
+    are cached in memory for ~2 minutes; pass `refresh=true` after installing new
     presets/plugins. Check `partial`/`limit_reasons` before assuming no match."""
     return get_ableton_connection().send_command(
         "search_browser",
