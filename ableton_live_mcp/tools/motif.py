@@ -22,16 +22,35 @@ Notes use the project's standard dict shape, identical to ``generators.py``:
 to 1-127, and start times kept non-negative.
 """
 
-from mcp.server.fastmcp import Context
+import math
+from typing import Literal
+
 from mcp.types import ToolAnnotations
 
 from ..app import mcp
 from ..connection import get_ableton_connection
 from .generators import _note, _write_clip
+from .generators_advanced import humanize
 
 
-def _mute_of(n):
-    return bool(n.get("mute", False))
+def _transformed_note(note, **changes):
+    start = max(0.0, float(changes.get("start_time", note["start_time"])))
+    duration = max(0.0, float(changes.get("duration", note["duration"])))
+    result = _note(
+        changes.get("pitch", note["pitch"]),
+        start,
+        duration,
+        note["velocity"],
+        bool(note.get("mute", False)),
+    )
+    # Do not quantize an existing note's timing/velocity during a pitch change.
+    result.update(start_time=start, duration=duration)
+    if 0 <= note["velocity"] <= 127:
+        result["velocity"] = note["velocity"]
+    for field in ("probability", "velocity_deviation", "release_velocity"):
+        if field in note:
+            result[field] = note[field]
+    return result
 
 
 def _span(notes):
@@ -49,27 +68,25 @@ def transpose(notes, semitones):
     the input is not mutated.
     """
     s = int(semitones)
-    return [
-        _note(n["pitch"] + s, n["start_time"], n["duration"], n["velocity"], _mute_of(n))
-        for n in notes
-    ]
+    return [_transformed_note(n, pitch=n["pitch"] + s) for n in notes]
 
 
 def invert(notes, axis_pitch=None):
     """Mirror every pitch about ``axis_pitch`` (melodic inversion).
 
     Each pitch ``p`` maps to ``2*axis - p`` (an up-third becomes a down-third,
-    etc.). ``axis_pitch`` defaults to the first note's pitch, which leaves that
+    etc.). ``axis_pitch`` defaults to the earliest note's pitch (lowest pitch on a tie), leaving that
     note fixed. Timing is untouched; results are clamped to 0-127. Returns a new
     list; the input is not mutated.
     """
     if not notes:
         return []
-    axis = notes[0]["pitch"] if axis_pitch is None else int(axis_pitch)
-    return [
-        _note(2 * axis - n["pitch"], n["start_time"], n["duration"], n["velocity"], _mute_of(n))
-        for n in notes
-    ]
+    axis = (
+        min(notes, key=lambda n: (n["start_time"], n["pitch"]))["pitch"]
+        if axis_pitch is None
+        else int(axis_pitch)
+    )
+    return [_transformed_note(n, pitch=2 * axis - n["pitch"]) for n in notes]
 
 
 def retrograde(notes, total=None):
@@ -86,16 +103,7 @@ def retrograde(notes, total=None):
     if not notes:
         return []
     t = _span(notes) if total is None else float(total)
-    return [
-        _note(
-            n["pitch"],
-            t - (n["start_time"] + n["duration"]),
-            n["duration"],
-            n["velocity"],
-            _mute_of(n),
-        )
-        for n in notes
-    ]
+    return [_transformed_note(n, start_time=t - (n["start_time"] + n["duration"])) for n in notes]
 
 
 def augment(notes, factor):
@@ -107,7 +115,7 @@ def augment(notes, factor):
     """
     f = float(factor)
     return [
-        _note(n["pitch"], n["start_time"] * f, n["duration"] * f, n["velocity"], _mute_of(n))
+        _transformed_note(n, start_time=n["start_time"] * f, duration=n["duration"] * f)
         for n in notes
     ]
 
@@ -124,19 +132,17 @@ def phase_pattern(notes, repeats, shift):
     list of ``repeats * len(notes)`` notes; the input is not mutated.
     """
     reps = max(0, int(repeats))
+    if not notes:
+        return []
+    if len(notes) * reps > 32000:
+        raise ValueError("Phasing would exceed the 32000-note output limit")
+    if not math.isfinite(float(shift)):
+        raise ValueError("shift must be finite")
     out = []
     for k in range(reps):
         offset = k * float(shift)
         for n in notes:
-            out.append(
-                _note(
-                    n["pitch"],
-                    n["start_time"] + offset,
-                    n["duration"],
-                    n["velocity"],
-                    _mute_of(n),
-                )
-            )
+            out.append(_transformed_note(n, start_time=n["start_time"] + offset))
     return out
 
 
@@ -154,52 +160,33 @@ def additive(notes, steps):
         return []
     # Clip notes arrive in whatever order Live returns them; "first i notes"
     # only makes musical sense in time order.
-    notes = sorted(notes, key=lambda n: n["start_time"])
     m = min(len(notes), max(1, int(steps)))
+    if m * (m + 1) // 2 > 32000:
+        raise ValueError("Additive generation would exceed the 32000-note output limit")
+    notes = sorted(notes, key=lambda n: n["start_time"])
     base = notes[0]["start_time"]
     out = []
     cursor = 0.0
     for i in range(1, m + 1):
         sub = notes[:i]
         for n in sub:
-            out.append(
-                _note(
-                    n["pitch"],
-                    cursor + (n["start_time"] - base),
-                    n["duration"],
-                    n["velocity"],
-                    _mute_of(n),
-                )
-            )
+            out.append(_transformed_note(n, start_time=cursor + (n["start_time"] - base)))
         cursor += _span(sub) - base
     return out
 
 
 # ── wire helpers ─────────────────────────────────────────────────────
 
-_TRANSFORMS = ("transpose", "invert", "retrograde", "augment")
+_TRANSFORMS = ("transpose", "invert", "retrograde", "augment", "humanize")
 
 
-def _read_clip_notes(track_index, clip_index):
-    """Read a Session clip's notes and normalize them to the standard shape.
-
-    Returns ``(notes, length)`` where ``length`` is the source clip's length in
-    beats (used to preserve length when overwriting in place)."""
+def _read_clip_source(track_index, clip_index):
     conn = get_ableton_connection()
     raw = conn.send_command(
         "get_clip_notes", {"track_index": track_index, "clip_index": clip_index}
     )
-    notes = [
-        _note(
-            n["pitch"],
-            n["start_time"],
-            n["duration"],
-            n["velocity"],
-            n.get("mute", False),
-        )
-        for n in raw.get("notes", [])
-    ]
-    return notes, float(raw.get("length", 0.0) or 0.0)
+    notes = [_transformed_note(n) for n in raw.get("notes", [])]
+    return notes, raw
 
 
 def _clip_length(notes, floor=1.0):
@@ -228,65 +215,94 @@ def _motif_from_pitches(pitches, note_length, velocity):
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
 def transform_clip(
-    ctx: Context,
     track_index: int,
     clip_index: int,
-    op: str,
+    op: Literal["transpose", "invert", "retrograde", "augment", "humanize"],
     amount: float = 0.0,
+    timing: float = 0.02,
+    velocity: int = 8,
+    seed: int | None = None,
     dest_clip_index: int | None = None,
 ) -> str:
-    """Read a MIDI clip's notes, apply a classical motif transformation, and write
-    the result. Overwrites the source clip unless ``dest_clip_index`` is given
-    (in which case that destination slot is REPLACED instead).
+    """Read a Session MIDI clip, transform its notes, and write back (or to `dest_clip_index`).
 
-    op (one of):
-      transpose  - shift every pitch by ``amount`` semitones (integer; may be
-                   negative). Timing unchanged; out-of-range pitches clamped.
-      invert     - mirror pitches about the first note's pitch (up-motion becomes
-                   down-motion). ``amount`` is ignored.
-      retrograde - play the motif backwards in time (onset order reversed,
-                   durations preserved). ``amount`` is ignored.
-      augment    - scale start times and durations by ``amount`` (a factor > 1
-                   stretches/slows, 0 < ``amount`` < 1 compresses/speeds up).
-                   Requires ``amount`` > 0.
-
-    ``amount`` therefore means semitones for transpose and a time factor for
-    augment. Returns a short summary of what was written.
-    """
+    - transpose: shift pitches by `amount` semitones (int).
+    - invert: mirror pitches about the earliest note.
+    - retrograde: reverse note onset order across the clip's phrase length.
+    - augment: scale start times and durations by `amount` (>0).
+    - humanize: apply random `timing` (beats) and `velocity` jitter (`seed` for reproducibility)."""
     op_key = op.strip().lower()
     if op_key not in _TRANSFORMS:
         raise ValueError(f"unknown op '{op}'. Known: {list(_TRANSFORMS)}")
+    if op_key == "transpose" and (not math.isfinite(amount) or amount != int(amount)):
+        raise ValueError("Transpose amount must be a finite integer number of semitones")
+    if op_key == "augment" and (not math.isfinite(amount) or amount <= 0):
+        raise ValueError("augment needs amount > 0 (a time factor)")
 
-    src, src_len = _read_clip_notes(track_index, clip_index)
+    if op_key == "humanize" and dest_clip_index is None:
+        conn = get_ableton_connection()
+        raw = conn.send_command(
+            "get_clip_notes", {"track_index": track_index, "clip_index": clip_index}
+        )
+        src = raw.get("notes", [])
+        if not src:
+            return f"No notes to humanize in track {track_index} slot {clip_index}"
+        jittered = humanize(src, timing=timing, velocity=velocity, seed=seed)
+        conn.send_command(
+            "add_notes_to_clip",
+            {"track_index": track_index, "clip_index": clip_index, "notes": jittered},
+        )
+        return (
+            f"humanized (timing={timing}, velocity={velocity}): wrote {len(jittered)} notes "
+            f"to track {track_index} slot {clip_index}"
+        )
+
+    src, source = _read_clip_source(track_index, clip_index)
     if not src:
         return f"No notes to transform in track {track_index} slot {clip_index}"
+    if "loop_start" not in source or "looping" not in source:
+        raise ValueError(
+            "Bridge does not expose phrase boundaries; update the bridge before transforming"
+        )
+    start_key, end_key = (
+        ("loop_start", "loop_end") if source["looping"] else ("start_marker", "end_marker")
+    )
+    start, end = float(source[start_key]), float(source[end_key])
+    if not math.isfinite(start) or not math.isfinite(end) or not 0 <= start < end:
+        raise ValueError("Source phrase has invalid boundaries; no edit made")
+    dest = clip_index if dest_clip_index is None else int(dest_clip_index)
+    if dest == clip_index and (start != 0 or float(source.get("start_marker", start)) != 0):
+        raise ValueError(
+            "Shifted phrases require a different dest_clip_index to preserve source automation and markers; no edit made"
+        )
+    if any(n["start_time"] < start or n["start_time"] + n["duration"] > end + 1e-6 for n in src):
+        raise ValueError(
+            "Source has notes outside or crossing its active phrase; preserve or trim them before transforming. No edit made."
+        )
+    src = [{**note, "start_time": note["start_time"] - start} for note in src]
+    src_len = end - start
 
     if op_key == "transpose":
         result = transpose(src, amount)
         detail = f"transposed {amount:+.0f} semitones"
     elif op_key == "invert":
         result = invert(src)
-        detail = f"inverted about pitch {src[0]['pitch']}"
+        axis = min(src, key=lambda n: (n["start_time"], n["pitch"]))["pitch"]
+        detail = f"inverted about pitch {axis}"
     elif op_key == "retrograde":
-        result = retrograde(src)
+        result = retrograde(src, total=src_len)
         detail = "retrograded"
+    elif op_key == "humanize":
+        result = humanize(src, timing=timing, velocity=velocity, seed=seed)
+        detail = f"humanized (timing={timing}, velocity={velocity})"
     else:  # augment
-        if amount <= 0:
-            raise ValueError("augment needs amount > 0 (a time factor)")
         result = augment(src, amount)
         detail = f"augmented x{amount:g}"
 
-    dest = clip_index if dest_clip_index is None else int(dest_clip_index)
-    # Preserve length on an in-place transpose/invert/retrograde; recompute when
-    # augmenting (it changes duration) or writing to a fresh destination slot.
-    if dest == clip_index and op_key in ("transpose", "invert", "retrograde") and src_len > 0:
-        length = src_len
-    else:
-        length = _clip_length(result)
-    _write_clip(track_index, dest, length, result)
+    length = src_len * amount if op_key == "augment" else src_len
+    count = _write_clip(track_index, dest, length, result)
     return (
-        f"{detail}: wrote {len(result)} notes from track {track_index} slot {clip_index} "
-        f"to slot {dest}"
+        f"{detail}: wrote {count} notes from track {track_index} slot {clip_index} to slot {dest}"
     )
 
 
@@ -294,85 +310,42 @@ def _motif_source(track_index, pitches, note_length, velocity, source_clip_index
     """Read a motif from a source clip if given, else build one from a pitch list.
     Returns the note list (empty if the source clip has no notes)."""
     if source_clip_index is not None:
-        motif, _ = _read_clip_notes(track_index, int(source_clip_index))
-        return motif
+        return _read_clip_source(track_index, int(source_clip_index))[0]
     return _motif_from_pitches(_parse_pitches(pitches), note_length, velocity)
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
-def generate_phase(
-    ctx: Context,
+def generate_process(
     track_index: int,
     clip_index: int,
+    mode: Literal["phase", "additive"] = "phase",
     pitches: str = "60 62 64 67 69",
     note_length: float = 0.5,
     repeats: int = 8,
     shift: float = 0.25,
-    velocity: int = 90,
-    source_clip_index: int | None = None,
-) -> str:
-    """Write a Steve-Reich phasing pattern into a Session clip. REPLACES the
-    clip's notes if it already exists.
-
-    Builds a short one-voice motif (each pitch a ``note_length``-beat note, back
-    to back) from ``pitches`` -- a space-/comma-separated list of MIDI numbers,
-    e.g. "60 62 64 67 69". Then stacks ``repeats`` copies of that motif, each copy
-    starting ``shift`` beats later than the last, so the copies drift against one
-    another. A ``shift`` smaller than the motif length (len(pitches)*note_length)
-    gives the classic overlapping phase texture; ``shift`` == motif length is a
-    plain loop.
-
-    If ``source_clip_index`` is given, the motif is read from that clip on the
-    same track instead of built from ``pitches``. Returns a short summary.
-    """
-    motif = _motif_source(track_index, pitches, note_length, velocity, source_clip_index)
-    if not motif:
-        return f"No motif notes to phase (source clip empty?) on track {track_index}"
-
-    notes = phase_pattern(motif, repeats, shift)
-    length = _clip_length(notes)
-    n = _write_clip(track_index, clip_index, length, notes)
-    return (
-        f"Wrote a {repeats}x phase pattern (shift {shift} beats, {n} notes) "
-        f"to track {track_index} slot {clip_index}"
-    )
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
-def generate_additive(
-    ctx: Context,
-    track_index: int,
-    clip_index: int,
-    pitches: str = "60 62 64 65 67 69",
-    note_length: float = 0.5,
     steps: int = 0,
     velocity: int = 90,
     source_clip_index: int | None = None,
 ) -> str:
-    """Write a Philip-Glass additive process into a Session clip. REPLACES the
-    clip's notes if it already exists.
+    """Write a minimalist process pattern into a Session clip (REPLACES existing notes).
 
-    Builds a short one-voice motif (each pitch a ``note_length``-beat note, back
-    to back) from ``pitches`` -- a space-/comma-separated list of MIDI numbers.
-    Then plays the first 1 note, then the first 2, then the first 3 ...
-    concatenated end to end, so the phrase audibly grows one note per stage.
-    ``steps`` is how many stages to build (0 = use every note; capped at the
-    number of pitches).
-
-    If ``source_clip_index`` is given, the motif is read from that clip on the
-    same track instead of built from ``pitches``. Returns a short summary.
-    """
+    - mode='phase': Steve-Reich phasing — stack `repeats` copies shifted by `shift` beats.
+    - mode='additive': Philip-Glass additive build-up — 1st note, 1st 2 notes, ..., up to `steps` (0=all).
+    Build the motif from space/comma-separated MIDI `pitches` or read `source_clip_index`."""
     motif = _motif_source(track_index, pitches, note_length, velocity, source_clip_index)
     if not motif:
+        return f"No motif notes for {mode} process (source clip empty?) on track {track_index}"
+    if mode == "additive":
+        n_steps = len(motif) if steps <= 0 else steps
+        notes = additive(motif, n_steps)
+        n = _write_clip(track_index, clip_index, _clip_length(notes), notes)
         return (
-            f"No motif notes for the additive process (source clip empty?) on track {track_index}"
+            f"Wrote an additive build-up ({min(len(motif), n_steps)} stages, {n} notes) "
+            f"to track {track_index} slot {clip_index}"
         )
-
-    n_steps = len(motif) if steps <= 0 else steps
-    notes = additive(motif, n_steps)
-    length = _clip_length(notes)
-    n = _write_clip(track_index, clip_index, length, notes)
+    notes = phase_pattern(motif, repeats, shift)
+    n = _write_clip(track_index, clip_index, _clip_length(notes), notes)
     return (
-        f"Wrote an additive build-up ({min(len(motif), n_steps)} stages, {n} notes) "
+        f"Wrote a {repeats}x phase pattern (shift {shift} beats, {n} notes) "
         f"to track {track_index} slot {clip_index}"
     )

@@ -2,9 +2,9 @@
   "manifest_version": "0.4",
   "name": "ableton-live-mcp",
   "display_name": "Ableton Live",
-  "version": "1.8.1",
-  "description": "Control Ableton Live 11/12 with 156 typed tools for MIDI, devices, arrangement, mixing, automation, and offline analysis.",
-  "long_description": "156 typed tools for controlling a running Ableton Live set: session and transport, tracks and mixer, clips and MIDI, devices and automation, the browser, the arrangement, and built-in generators, plus offline tools that read and diff saved .als files with Live closed. Install the bundled Remote Script with `ableton-live-mcp install` during setup and again after package upgrades.",
+  "version": "2.0.0",
+  "description": "Control Ableton Live with 73 typed tools. Release validation targets macOS and Live 12.4.16; Windows and Live 11 are unverified.",
+  "long_description": "73 consolidated, typed tools for controlling a running Ableton Live set: session and transport, tracks and mixer, clips and bar|beat MIDI notation, unified devices/racks/plugins and automation, the browser, arrangement, AI Ears audio analysis/spectrograms, and built-in generators, plus offline tools that inspect and diff saved .als/.adg files with Live closed. Install the bundled Remote Script with `mcp-server-ableton-live install` during setup and again after package upgrades.",
   "author": {
     "name": "Wouter Stierhout",
     "url": "https://github.com/wstierhout"
@@ -13,12 +13,22 @@
   "documentation": "https://abletonmcp.com/docs/",
   "support": "https://github.com/wstierhout/ableton-live-mcp/issues",
   "license": "MIT",
-  "keywords": ["ableton", "ableton live", "music", "midi", "daw", "mcp"],
+  "keywords": [
+    "ableton",
+    "ableton live",
+    "music",
+    "midi",
+    "daw",
+    "mcp"
+  ],
   "server": {
     "type": "python",
+    "entry_point": "ableton_live_mcp/server.py",
     "mcp_config": {
       "command": "uvx",
-      "args": ["mcp-server-ableton-live@1.8.1"],
+      "args": [
+        "mcp-server-ableton-live@2.0.0"
+      ],
       "env": {
         "ABLETON_TOOLSETS": "${user_config.toolsets}"
       }

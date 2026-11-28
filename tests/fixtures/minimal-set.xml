@@ -1,0 +1,132 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Ableton MajorVersion="5" MinorVersion="12.0_12049" Creator="Ableton Live 12.0">
+  <LiveSet>
+    <Tracks>
+      <MidiTrack>
+        <Name><EffectiveName Value="Keys"/><UserName Value=""/></Name>
+        <Color Value="17"/>
+        <AutomationEnvelopes><Envelopes>
+          <AutomationEnvelope/>
+        </Envelopes></AutomationEnvelopes>
+        <DeviceChain>
+          <Mixer>
+            <Speaker><Manual Value="false"/></Speaker>
+            <SoloSink Value="false"/>
+            <Volume><Manual Value="0.85"/></Volume>
+            <Pan><Manual Value="-0.25"/></Pan>
+          </Mixer>
+          <MainSequencer>
+            <ClipSlotList>
+              <ClipSlot><ClipSlot><Value>
+                <MidiClip>
+                  <CurrentStart Value="0"/>
+                  <CurrentEnd Value="4"/>
+                  <Name Value="Chords"/>
+                  <Loop><LoopOn Value="true"/></Loop>
+                  <Notes>
+                    <KeyTracks>
+                      <KeyTrack>
+                        <MidiKey Value="60"/>
+                        <Notes>
+                          <MidiNoteEvent Time="0" Duration="1" Velocity="100"/>
+                          <MidiNoteEvent Time="2" Duration="1" Velocity="90"/>
+                        </Notes>
+                      </KeyTrack>
+                    </KeyTracks>
+                  </Notes>
+                </MidiClip>
+              </Value></ClipSlot></ClipSlot>
+            </ClipSlotList>
+          </MainSequencer>
+          <FreezeSequencer>
+            <ClipSlotList>
+              <ClipSlot><ClipSlot><Value>
+                <AudioClip>
+                  <CurrentStart Value="0"/>
+                  <CurrentEnd Value="4"/>
+                  <Name Value="Freeze 1"/>
+                </AudioClip>
+              </Value></ClipSlot></ClipSlot>
+            </ClipSlotList>
+          </FreezeSequencer>
+          <DeviceChain>
+            <Devices>
+              <Operator>
+                <On><Manual Value="true"/></On>
+                <UserName Value=""/>
+              </Operator>
+            </Devices>
+          </DeviceChain>
+        </DeviceChain>
+      </MidiTrack>
+      <AudioTrack>
+        <Name><EffectiveName Value="Vox"/></Name>
+        <Color Value="4"/>
+        <DeviceChain>
+          <Mixer>
+            <Speaker><Manual Value="true"/></Speaker>
+            <SoloSink Value="false"/>
+            <Volume><Manual Value="0.6309573444801932"/></Volume>
+            <Pan><Manual Value="0.0"/></Pan>
+          </Mixer>
+          <MainSequencer><ClipSlotList/></MainSequencer>
+          <DeviceChain><Devices/></DeviceChain>
+        </DeviceChain>
+      </AudioTrack>
+    </Tracks>
+    <MainTrack>
+      <Name><EffectiveName Value="Main"/></Name>
+      <AutomationEnvelopes><Envelopes>
+        <AutomationEnvelope/>
+        <AutomationEnvelope/>
+      </Envelopes></AutomationEnvelopes>
+      <DeviceChain>
+        <Mixer>
+          <Speaker><Manual Value="true"/></Speaker>
+          <Volume><Manual Value="1.0"/></Volume>
+          <Pan><Manual Value="0.0"/></Pan>
+          <Tempo><Manual Value="92.5"/></Tempo>
+          <TimeSignature>
+            <TimeSignatures>
+              <RemoteableTimeSignature>
+                <Numerator Value="4"/>
+                <Denominator Value="4"/>
+              </RemoteableTimeSignature>
+            </TimeSignatures>
+          </TimeSignature>
+        </Mixer>
+        <DeviceChain>
+          <Devices>
+            <AudioEffectGroupDevice>
+              <On><Manual Value="true"/></On>
+              <UserName Value="Master Bus"/>
+              <Branches>
+                <AudioEffectBranch>
+                  <DeviceChain>
+                    <AudioToAudioDeviceChain>
+                      <Devices>
+                        <GlueCompressor>
+                          <On><Manual Value="true"/></On>
+                          <UserName Value=""/>
+                        </GlueCompressor>
+                      </Devices>
+                    </AudioToAudioDeviceChain>
+                  </DeviceChain>
+                </AudioEffectBranch>
+              </Branches>
+            </AudioEffectGroupDevice>
+          </Devices>
+        </DeviceChain>
+      </DeviceChain>
+    </MainTrack>
+    <Scenes>
+      <Scene><Name Value="Intro"/></Scene>
+      <Scene><Name Value="Drop"/></Scene>
+    </Scenes>
+    <Locators>
+      <Locators>
+        <Locator><Time Value="16"/><Name Value="Verse"/></Locator>
+      </Locators>
+    </Locators>
+  </LiveSet>
+</Ableton>

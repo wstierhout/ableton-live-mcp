@@ -6,28 +6,20 @@ generated parts. Recipes only orchestrate existing tools and the pure generators
 so they add no new Live-API surface.
 """
 
-import json
-
-from mcp.server.fastmcp import Context
 from mcp.types import ToolAnnotations
 
 from ..app import mcp
 from ..connection import AbletonCommandError, get_ableton_connection, logger
 from . import generators_advanced as ga
+from ._util import params
 from .generators import _write_clip
 
 
-def _new_track(conn, name):
-    idx = conn.send_command("create_midi_track", {"index": -1})["index"]
-    conn.send_command("set_track_name", {"track_index": idx, "name": name})
-    return idx
-
-
-def _try_load(conn, track_index, query):
+def _try_load(conn, track_index, query, expected_track_id=None):
     """Best-effort: search the browser and load the first fitting item. Search/
     load failures are swallowed so the recipe still completes (the track is just
-    silent until an instrument is added) - but a dead connection is not, since
-    every later step would fail anyway. Returns the loaded item's name or None."""
+    silent until an instrument is added) - but a dead connection or stale track
+    target is not. Returns the instrument name plus search coverage or a warning."""
     try:
         result = conn.send_command("search_browser", {"query": query, "max_results": 5})
         matches = result.get("matches") if isinstance(result, dict) else None
@@ -37,12 +29,31 @@ def _try_load(conn, track_index, query):
         )
         if pick:
             conn.send_command(
-                "load_browser_item", {"track_index": track_index, "item_uri": pick["uri"]}
+                "load_browser_item",
+                params(
+                    track_index=track_index,
+                    item_uri=pick["uri"],
+                    expected_track_id=expected_track_id,
+                ),
             )
-            return pick.get("name")
+            return {
+                "instrument": pick.get("name"),
+                "search_partial": bool(result.get("partial")),
+                "search_limit_reasons": result.get("limit_reasons", []),
+            }
+        if isinstance(result, dict) and result.get("partial"):
+            return {
+                "instrument": None,
+                "search_partial": True,
+                "search_limit_reasons": result.get("limit_reasons", []),
+                "warning": "Browser search incomplete; no instrument selected. Narrow the category/query.",
+            }
     except AbletonCommandError as e:
+        if "stale track target" in str(e).lower():
+            raise
         logger.debug(f"Recipe instrument load skipped ({query!r}): {e}")
-    return None
+        return {"instrument": None, "warning": str(e)}
+    return {"instrument": None, "search_partial": False}
 
 
 def _build(
@@ -50,26 +61,43 @@ def _build(
 ):
     if bars < 1:
         raise ValueError("bars must be at least 1")
-    conn.send_command("set_tempo", {"tempo": tempo})
     chords = ga.progression_for_genre(genre, key, scale, bars)
-    length = bars * 4.0
+    # Validate/generate every part before editing the set.
     drum_bars = min(bars, 2)
+    drum_notes = ga.drum_groove(bars=drum_bars, style=drum_style)
+    bass_notes = ga.walking_bass(chords, key=key, scale=scale)
+    chord_notes = ga.voice_progression(chords, style=chord_style)
+    length = bars * 4.0
+    parts = (
+        ("Drums", "drum", drum_bars * 4.0, drum_notes),
+        ("Bass", bass_query, length, bass_notes),
+        ("Chords", chord_query, length, chord_notes),
+    )
+    created = conn.send_command(
+        "batch",
+        {
+            "commands": [{"type": "set_tempo", "params": {"tempo": tempo}}]
+            + [{"type": "create_midi_track", "params": {"index": -1}} for _ in parts]
+        },
+    )
+    created_tracks = [(r["result"]["index"], r["result"].get("id")) for r in created["results"][1:]]
+    conn.send_command(
+        "batch",
+        {
+            "commands": [
+                {
+                    "type": "set_track_name",
+                    "params": params(track_index=idx, name=name, expected_track_id=tid),
+                }
+                for (idx, tid), (name, _, _, _) in zip(created_tracks, parts)
+            ]
+        },
+    )
     result = {"genre": genre, "tempo": tempo, "key": key, "progression": chords, "tracks": []}
-
-    drums = _new_track(conn, "Drums")
-    kit = _try_load(conn, drums, "drum")
-    _write_clip(drums, 0, drum_bars * 4.0, ga.drum_groove(bars=drum_bars, style=drum_style))
-    result["tracks"].append({"name": "Drums", "index": drums, "instrument": kit})
-
-    bass = _new_track(conn, "Bass")
-    binst = _try_load(conn, bass, bass_query)
-    _write_clip(bass, 0, length, ga.walking_bass(chords, key=key, scale=scale))
-    result["tracks"].append({"name": "Bass", "index": bass, "instrument": binst})
-
-    chord_track = _new_track(conn, "Chords")
-    cinst = _try_load(conn, chord_track, chord_query)
-    _write_clip(chord_track, 0, length, ga.voice_progression(chords, style=chord_style))
-    result["tracks"].append({"name": "Chords", "index": chord_track, "instrument": cinst})
+    for (idx, tid), (name, query, clip_len, notes) in zip(created_tracks, parts):
+        loaded = _try_load(conn, idx, query, expected_track_id=tid)
+        count = _write_clip(idx, 0, clip_len, notes, expected_track_id=tid)
+        result["tracks"].append({"name": name, "index": idx, "note_count": count, **loaded})
     return result
 
 
@@ -100,27 +128,22 @@ RECIPES = {
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def list_recipes(ctx: Context) -> str:
+def list_recipes() -> dict:
     """List the built-in composition recipes (name, description, and default
     tempo/key/scale/bars), for use with apply_recipe."""
-    return json.dumps(
-        {
-            n: {"description": r["description"], "defaults": r["defaults"]}
-            for n, r in RECIPES.items()
-        },
-        indent=2,
-    )
+    return {
+        n: {"description": r["description"], "defaults": r["defaults"]} for n, r in RECIPES.items()
+    }
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
 def apply_recipe(
-    ctx: Context,
     name: str,
     tempo: float | None = None,
     key: str | None = None,
     scale: str | None = None,
     bars: int | None = None,
-) -> str:
+) -> dict:
     """Scaffold a genre starter in one call: set the tempo, add Drums, Bass, and
     Chords MIDI tracks, try to load fitting instruments, and write generated
     parts. `name` is one from list_recipes (e.g. "lofi_beat", "house_groove").
@@ -138,4 +161,4 @@ def apply_recipe(
         bars if bars is not None else d["bars"],
         **recipe["args"],
     )
-    return json.dumps(result, indent=2)
+    return result

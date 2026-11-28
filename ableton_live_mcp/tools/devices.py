@@ -1,9 +1,10 @@
-"""Device loading and parameter control, incl. Master/Return chains."""
+"""Unified device, rack, Simpler, sidechain, and VST/AU plugin tools."""
 
-import json
+import math
+from typing import Annotated, Literal
 
-from mcp.server.fastmcp import Context
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from ..app import mcp
 from ..connection import get_ableton_connection
@@ -12,242 +13,235 @@ from ._util import (
     DeviceIndex,
     DeviceParameter,
     DeviceParameterValue,
-    ReturnIndex,
     ToggleState,
     TrackIndex,
+    TrackType,
     params,
 )
 
+ParameterQuery = Annotated[
+    str | None,
+    Field(
+        description=(
+            "Optional case-insensitive substring filter on parameter name "
+            "(e.g. 'filter', 'glide', 'freq', 'gain') to avoid dumping 100+ parameters."
+        )
+    ),
+]
+ChainIndex = Annotated[
+    int | None,
+    Field(
+        ge=0,
+        description=(
+            "Optional rack chain index from get_rack_info to target a nested "
+            "chain device (requires chain_device_index)."
+        ),
+    ),
+]
+ChainDeviceIndex = Annotated[
+    int | None,
+    Field(
+        ge=0,
+        description=(
+            "Optional device index inside chain_index from get_rack_info (requires chain_index)."
+        ),
+    ),
+]
+
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def load_instrument_or_effect(ctx: Context, track_index: int, uri: str) -> str:
-    """
-    Load an instrument or effect onto a track using its URI.
+def load_browser_item(
+    uri: BrowserItemUri,
+    track_index: TrackIndex = 0,
+    track_type: TrackType = "track",
+) -> dict:
+    """Load a browser preset, instrument, effect, or plugin by URI onto a track, return, or Master.
 
-    Parameters:
-    - track_index: The index of the track to load the instrument on
-    - uri: The URI of the instrument or effect to load (e.g., 'query:Synths#Instrument%20Rack:Bass:FileId_5116')
-    """
-    result = get_ableton_connection().send_command(
-        "load_browser_item", {"track_index": track_index, "item_uri": uri}
-    )
-    # The Remote Script raises on failure, so a reply means it loaded.
-    return f"Loaded '{result.get('item_name', uri)}' on track '{result.get('track_name', track_index)}'"
+    Obtain `uri` from search_browser or browse_library. `track_index` is ignored
+    when `track_type='master'` (0=Return A for `track_type='return'`). For native
+    Live 12.3+ devices by name without browser search, prefer insert_device."""
+    if not isinstance(uri, str) or not uri.strip():
+        raise ValueError("Provide a non-empty browser URI from search_browser")
+    conn = get_ableton_connection()
+    if track_type == "return":
+        return conn.send_command(
+            "load_device_to_return", {"return_index": track_index, "item_uri": uri}
+        )
+    if track_type == "master":
+        return conn.send_command("load_device_to_master", {"item_uri": uri})
+    return conn.send_command("load_browser_item", {"track_index": track_index, "item_uri": uri})
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def get_device_parameters(ctx: Context, track_index: int, device_index: int) -> str:
-    """List all parameters of a device on a track: names, values, ranges, display strings."""
-    result = get_ableton_connection().send_command(
-        "get_device_parameters", {"track_index": track_index, "device_index": device_index}
+def get_device_parameters(
+    track_index: TrackIndex,
+    device_index: DeviceIndex,
+    track_type: TrackType = "track",
+    query: ParameterQuery = None,
+    chain_index: ChainIndex = None,
+    chain_device_index: ChainDeviceIndex = None,
+) -> dict:
+    """List parameters of a device on a track, return, Master, or inside a rack chain.
+
+    Returns real indices, names, native values/ranges, and display strings. Pass
+    `query` (e.g. 'filter', 'glide', 'gain') on large synths to filter by name.
+    Pass `chain_index` + `chain_device_index` (from get_rack_info) to inspect a
+    device inside a rack chain. `track_index` is ignored when `track_type='master'`."""
+    if (chain_index is None) != (chain_device_index is None):
+        raise ValueError("Pass both chain_index and chain_device_index to inspect a chain device")
+    conn = get_ableton_connection()
+    if chain_index is not None:
+        conn.require_capability("chain_device_parameters")
+        if track_type != "track":
+            conn.require_capability("unified_device_targets")
+        return conn.send_command(
+            "get_device_parameters",
+            params(
+                track_index=track_index,
+                device_index=device_index,
+                track_type=track_type if track_type != "track" else None,
+                query=query,
+                chain_index=chain_index,
+                chain_device_index=chain_device_index,
+            ),
+        )
+    if track_type == "return":
+        return conn.send_command(
+            "get_return_device_parameters",
+            params(return_index=track_index, device_index=device_index, query=query),
+        )
+    if track_type == "master":
+        return conn.send_command(
+            "get_master_device_parameters",
+            params(device_index=device_index, query=query),
+        )
+    return conn.send_command(
+        "get_device_parameters",
+        params(track_index=track_index, device_index=device_index, query=query),
     )
-    return json.dumps(result, indent=2)
 
 
-def _set_param(command: str, prefix: str, **wire_params) -> str:
-    r = get_ableton_connection().send_command(command, wire_params)
-    result = f"{prefix}{r.get('device')}: {r.get('parameter')} = {r.get('display', r.get('value'))}"
-    if r.get("warning"):
-        result += f" (Warning: {r['warning']})"
-    return result
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 def set_device_parameter(
-    ctx: Context,
     track_index: TrackIndex,
     device_index: DeviceIndex,
     parameter: DeviceParameter,
     value: DeviceParameterValue,
-) -> str:
-    """Set a parameter after reading get_device_parameters. Numbers use the native range;
-    strings use display units ('250 Hz', '-6 dB') or exact enum labels. Unsupported
-    display mappings fail before writing. Returns Live's actual readback and warnings."""
-    return _set_param(
+    track_type: TrackType = "track",
+    chain_index: ChainIndex = None,
+    chain_device_index: ChainDeviceIndex = None,
+) -> dict:
+    """Set a parameter on a track, return, Master, or nested rack-chain device.
+
+    Read get_device_parameters first. Numbers use native ranges (clamped);
+    strings use display units ('250 Hz', '-3 dB', '90 ms') or exact enum labels.
+    Pass `chain_index` + `chain_device_index` from get_rack_info for nested rack
+    devices. `track_index` is ignored when `track_type='master'`."""
+    if (chain_index is None) != (chain_device_index is None):
+        raise ValueError("Pass both chain_index and chain_device_index to target a chain device")
+    conn = get_ableton_connection()
+    if chain_index is not None:
+        if track_type != "track":
+            raise ValueError("chain_index/chain_device_index require track_type='track'")
+        if isinstance(value, str):
+            try:
+                native = float(value)
+            except ValueError:
+                conn.require_capability("chain_display_values")
+            else:
+                if not math.isfinite(native):
+                    raise ValueError("Parameter value must be finite")
+        return conn.send_command(
+            "set_chain_device_parameter",
+            {
+                "track_index": track_index,
+                "device_index": device_index,
+                "chain_index": chain_index,
+                "chain_device_index": chain_device_index,
+                "parameter": parameter,
+                "value": value,
+            },
+        )
+    if track_type == "return":
+        return conn.send_command(
+            "set_return_device_parameter",
+            {
+                "return_index": track_index,
+                "device_index": device_index,
+                "parameter": parameter,
+                "value": value,
+            },
+        )
+    if track_type == "master":
+        return conn.send_command(
+            "set_master_device_parameter",
+            {"device_index": device_index, "parameter": parameter, "value": value},
+        )
+    return conn.send_command(
         "set_device_parameter",
-        "",
-        track_index=track_index,
-        device_index=device_index,
-        parameter=parameter,
-        value=value,
+        {
+            "track_index": track_index,
+            "device_index": device_index,
+            "parameter": parameter,
+            "value": value,
+        },
     )
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 def set_device_enabled(
-    ctx: Context,
     track_index: TrackIndex,
     device_index: DeviceIndex,
     enabled: ToggleState,
-) -> str:
-    """Enable or bypass one device on a regular track.
-
-    `true` turns the device on; `false` bypasses its processing while preserving
-    the device and parameter values. This changes audible signal flow but not
-    clip content. Use set_track_mute to silence the whole track, or
-    set_device_parameter to change one control.
-    """
-    r = get_ableton_connection().send_command(
+    track_type: TrackType = "track",
+) -> dict:
+    """Enable (`true`) or bypass (`false`) a device on a track, return, or Master."""
+    conn = get_ableton_connection()
+    if track_type != "track":
+        conn.require_capability("unified_device_targets")
+    return conn.send_command(
         "set_device_enabled",
-        {"track_index": track_index, "device_index": device_index, "enabled": enabled},
-    )
-    return f"{r.get('device')} enabled={r.get('enabled')}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False))
-def load_device_to_return(ctx: Context, return_index: ReturnIndex, item_uri: BrowserItemUri) -> str:
-    """Append one loadable browser device or preset to a return track's chain.
-
-    Obtain `item_uri` from search_browser. Loading selects the return track in
-    Live and creates a new device, so repeated calls add duplicates. Prefer audio
-    effects on returns; use load_instrument_or_effect for a regular track or
-    load_device_to_master for the Master chain.
-    """
-    r = get_ableton_connection().send_command(
-        "load_device_to_return", {"return_index": return_index, "item_uri": item_uri}
-    )
-    return f"Loaded {r.get('item_name')} onto return {return_index}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def load_device_to_master(ctx: Context, item_uri: str) -> str:
-    """Load a device/effect from the browser onto the Master/Main track (e.g. a limiter for mastering)."""
-    r = get_ableton_connection().send_command("load_device_to_master", {"item_uri": item_uri})
-    return f"Loaded {r.get('item_name')} onto master"
-
-
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def get_master_device_parameters(ctx: Context, device_index: int) -> str:
-    """List parameters of a device on the Master track."""
-    return json.dumps(
-        get_ableton_connection().send_command(
-            "get_master_device_parameters", {"device_index": device_index}
+        params(
+            track_index=track_index,
+            device_index=device_index,
+            enabled=enabled,
+            track_type=track_type if track_type != "track" else None,
         ),
-        indent=2,
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
-def set_master_device_parameter(
-    ctx: Context,
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def get_rack_info(
+    track_index: TrackIndex,
     device_index: DeviceIndex,
-    parameter: DeviceParameter,
-    value: DeviceParameterValue,
-) -> str:
-    """Set one enabled parameter on a device in the Master track's chain.
+    kind: Literal["chains", "drum_pads", "both"] = "chains",
+) -> dict:
+    """Inspect an Instrument/Effect/Drum Rack's chains (and nested devices) and/or occupied drum pads.
 
-    Call get_master_device_parameters first and use its parameter name/index and
-    native min/max; numeric out-of-range values are clamped. Display strings with
-    supported units or exact enum labels also work; unsupported mappings fail
-    before writing. This affects the full mix. Read back the resulting display.
-    Use set_device_parameter for a regular track or
-    set_return_device_parameter for a return track.
-    """
-    return _set_param(
-        "set_master_device_parameter",
-        "master ",
-        device_index=device_index,
-        parameter=parameter,
-        value=value,
-    )
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
-def set_return_device_parameter(
-    ctx: Context,
-    return_index: ReturnIndex,
-    device_index: DeviceIndex,
-    parameter: DeviceParameter,
-    value: DeviceParameterValue,
-) -> str:
-    """Set one enabled parameter on a device in a return track's chain.
-
-    Call get_return_device_parameters first and use its parameter name/index and
-    native min/max; numeric out-of-range values are clamped. Supported display-unit
-    strings and exact enum labels also work; unsupported mappings fail before writing.
-    Use set_device_parameter for
-    a regular track or set_master_device_parameter for the full-mix chain.
-    """
-    return _set_param(
-        "set_return_device_parameter",
-        f"return {return_index} ",
-        return_index=return_index,
-        device_index=device_index,
-        parameter=parameter,
-        value=value,
-    )
-
-
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def get_return_device_parameters(ctx: Context, return_index: int, device_index: int) -> str:
-    """List parameters of a device on a Return track: names, values, min/max,
-    display strings. Call before set_return_device_parameter."""
-    result = get_ableton_connection().send_command(
-        "get_return_device_parameters",
-        {"return_index": return_index, "device_index": device_index},
-    )
-    return json.dumps(result, indent=2)
-
-
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def get_rack_chains(ctx: Context, track_index: int, device_index: int) -> str:
-    """List an Instrument/Effect Rack's chains and the devices inside each -
-    previously unreachable nested devices. Use set_chain_device_parameter to
-    control them."""
-
-    r = get_ableton_connection().send_command(
-        "get_rack_chains", {"track_index": track_index, "device_index": device_index}
-    )
-    return json.dumps(r, indent=2)
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def set_chain_device_parameter(
-    ctx: Context,
-    track_index: int,
-    device_index: int,
-    chain_index: int,
-    chain_device_index: int,
-    parameter: str | int,
-    value: float,
-) -> str:
-    """Set a parameter on a device INSIDE a rack chain (indices from
-    get_rack_chains). Values clamp to the parameter's native range."""
-    return _set_param(
-        "set_chain_device_parameter",
-        "",
-        track_index=track_index,
-        device_index=device_index,
-        chain_index=chain_index,
-        chain_device_index=chain_device_index,
-        parameter=parameter,
-        value=value,
-    )
-
-
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def get_drum_pads(ctx: Context, track_index: int, device_index: int) -> str:
-    """List a Drum Rack's occupied pads (MIDI note, name, mute, solo)."""
-
-    r = get_ableton_connection().send_command(
-        "get_drum_pads", {"track_index": track_index, "device_index": device_index}
-    )
-    return json.dumps(r, indent=2)
+    Use the returned `chain_index` and `chain_device_index` with
+    get_device_parameters / set_device_parameter, or pad notes with set_drum_pad."""
+    conn = get_ableton_connection()
+    payload = {"track_index": track_index, "device_index": device_index}
+    if kind == "chains":
+        return conn.send_command("get_rack_chains", payload)
+    if kind == "drum_pads":
+        return conn.send_command("get_drum_pads", payload)
+    chains = conn.send_command("get_rack_chains", payload)
+    pads = conn.send_command("get_drum_pads", payload)
+    return {**chains, "pads": pads.get("pads", [])}
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
 def set_drum_pad(
-    ctx: Context,
-    track_index: int,
-    device_index: int,
+    track_index: TrackIndex,
+    device_index: DeviceIndex,
     note: int,
     mute: bool | None = None,
     solo: bool | None = None,
     name: str | None = None,
-) -> str:
-    """Mute/solo/rename a single Drum Rack pad by its MIDI note (e.g. 36=kick).
-    Per-pad muting = instant beat variations without touching the notes."""
-    r = get_ableton_connection().send_command(
+) -> dict:
+    """Mute, solo, or rename a Drum Rack pad by its MIDI note (e.g. 36=kick)."""
+    return get_ableton_connection().send_command(
         "set_drum_pad",
         params(
             track_index=track_index,
@@ -259,72 +253,60 @@ def set_drum_pad(
         ),
     )
 
-    return f"Pad {note}: {json.dumps(r)}"
-
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
 def rack_variation(
-    ctx: Context, track_index: int, device_index: int, action: str, index: int | None = None
-) -> str:
-    """Rack macro snapshots. action: "store" (save current macros as a
-    variation), "recall" (restore variation `index`), "randomize" (randomize
-    all macro knobs - instant sound-design exploration)."""
-    r = get_ableton_connection().send_command(
+    track_index: TrackIndex,
+    device_index: DeviceIndex,
+    action: Literal["store", "recall", "randomize"],
+    index: int | None = None,
+) -> dict:
+    """Manage rack macro snapshots: 'store', 'recall' (with `index`), or 'randomize'."""
+    return get_ableton_connection().send_command(
         "rack_variation",
         params(track_index=track_index, device_index=device_index, action=action, index=index),
     )
-    return f"{action}: variations={r.get('variation_count')}"
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def set_simpler_playback_mode(ctx: Context, track_index: int, device_index: int, mode: int) -> str:
-    """Set a Simpler device's playback mode: 0 = Classic, 1 = One-Shot, 2 = Slicing.
-    Slicing chops the sample into playable slices, central to lofi/hip-hop
-    sampling. Errors if the device at that index is not a Simpler."""
-    r = get_ableton_connection().send_command(
+def set_simpler_playback_mode(
+    track_index: TrackIndex, device_index: DeviceIndex, mode: int
+) -> dict:
+    """Set a Simpler device's playback mode: 0=Classic, 1=One-Shot, 2=Slicing."""
+    return get_ableton_connection().send_command(
         "set_simpler_playback_mode",
         {"track_index": track_index, "device_index": device_index, "mode": mode},
     )
-    return f"Simpler '{r.get('device')}' playback mode: {r.get('playback_mode')}"
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
-def replace_simpler_sample(
-    ctx: Context, track_index: TrackIndex, device_index: DeviceIndex, path: str
-) -> str:
-    """Replace a Simpler sample with an absolute local audio-file path. Requires Live 12.4+
-    AND runtime API support; otherwise fails before writing. Replaces musical content:
-    confirm the target and preserve the original set. Readback is not an audio audition.
-    """
-    return json.dumps(
-        get_ableton_connection().send_command(
-            "replace_simpler_sample",
-            {"track_index": track_index, "device_index": device_index, "path": path},
-        ),
-        indent=2,
+def replace_simpler_sample(track_index: TrackIndex, device_index: DeviceIndex, path: str) -> dict:
+    """Replace a Simpler sample with an absolute local audio-file path (Live 12.4+).
+
+    Replaces musical content: confirm the target and preserve the original set."""
+    return get_ableton_connection().send_command(
+        "replace_simpler_sample",
+        {"track_index": track_index, "device_index": device_index, "path": path},
     )
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def get_device_routing(ctx: Context, track_index: int, device_index: int) -> str:
-    """Read a device's audio-input (sidechain) routing: current input type/channel
-    and the available options. Only sidechain-capable devices (Compressor, Gate)
-    have this. Use the options with set_device_routing to pick a sidechain source."""
-    r = get_ableton_connection().send_command(
+def get_device_routing(track_index: TrackIndex, device_index: DeviceIndex) -> dict:
+    """Read a sidechain-capable device's audio-input routing (current + available options)."""
+    return get_ableton_connection().send_command(
         "get_device_routing", {"track_index": track_index, "device_index": device_index}
     )
-    return json.dumps(r, indent=2)
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
 def set_device_routing(
-    ctx: Context, track_index: int, device_index: int, field: str, display_name: str
-) -> str:
-    """Set a device's sidechain audio input. `field` is "input_routing_type" (the
-    source track/return) or "input_routing_channel" (Pre FX / Post FX / Post Mixer);
-    `display_name` is one of the options from get_device_routing. For ducking, also
-    enable the device's Sidechain parameter via set_device_parameter."""
-    r = get_ableton_connection().send_command(
+    track_index: TrackIndex,
+    device_index: DeviceIndex,
+    field: Literal["input_routing_type", "input_routing_channel"],
+    display_name: str,
+) -> dict:
+    """Set a device's sidechain audio input using display_name options from get_device_routing."""
+    return get_ableton_connection().send_command(
         "set_device_routing",
         {
             "track_index": track_index,
@@ -333,4 +315,131 @@ def set_device_routing(
             "display_name": display_name,
         },
     )
-    return f"'{r.get('device')}' {field}: {r.get(field)}"
+
+
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
+def insert_device(
+    track_index: TrackIndex,
+    device_name: Annotated[
+        str,
+        Field(
+            min_length=1,
+            description=(
+                "Native Live device name (e.g. 'EQ Eight', 'Compressor', 'Reverb', "
+                "'Drum Rack', 'Simpler', 'Wavetable', 'Auto Filter', 'Utility')."
+            ),
+        ),
+    ],
+    device_index: Annotated[
+        int, Field(ge=-1, description="Insertion index in the chain (-1 appends at the end).")
+    ] = -1,
+    track_type: TrackType = "track",
+    rack_index: DeviceIndex | None = None,
+    chain_index: Annotated[
+        int | None,
+        Field(ge=0, description="Optional chain index inside rack_index (requires rack_index)."),
+    ] = None,
+) -> dict:
+    """Insert a native Ableton Live device directly by name at any chain position (Live 12.3+).
+
+    Supports regular tracks, returns, Master, and chains inside racks. For VST/AU
+    plug-ins or custom presets, use search_browser + load_browser_item."""
+    return get_ableton_connection().send_command(
+        "insert_device",
+        params(
+            track_index=track_index,
+            device_name=device_name,
+            device_index=device_index,
+            track_type=track_type,
+            rack_index=rack_index,
+            chain_index=chain_index,
+        ),
+    )
+
+
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
+def move_device(
+    src_track_index: TrackIndex,
+    src_device_index: DeviceIndex,
+    dst_track_index: TrackIndex,
+    dst_device_index: Annotated[
+        int, Field(ge=-1, description="Destination index in the target chain (-1 appends).")
+    ] = -1,
+    src_track_type: TrackType = "track",
+    dst_track_type: TrackType = "track",
+) -> dict:
+    """Move or reorder a device within a track or across tracks (Live 12.3+)."""
+    return get_ableton_connection().send_command(
+        "move_device",
+        {
+            "src_track_index": src_track_index,
+            "src_device_index": src_device_index,
+            "dst_track_index": dst_track_index,
+            "dst_device_index": dst_device_index,
+            "src_track_type": src_track_type,
+            "dst_track_type": dst_track_type,
+        },
+    )
+
+
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
+def insert_rack_chain(
+    track_index: TrackIndex,
+    device_index: DeviceIndex,
+    chain_index: Annotated[int, Field(ge=-1, description="Insert index (-1 appends).")] = -1,
+    name: str | None = None,
+    in_note: Annotated[
+        int | None, Field(ge=0, le=127, description="Drum Rack pad MIDI note (e.g. 36=kick).")
+    ] = None,
+    out_note: Annotated[int | None, Field(ge=0, le=127)] = None,
+    choke_group: Annotated[int | None, Field(ge=0, le=16)] = None,
+) -> dict:
+    """Add a new chain to an Instrument, Audio Effect, MIDI Effect, or Drum Rack (Live 12.3+)."""
+    return get_ableton_connection().send_command(
+        "insert_rack_chain",
+        params(
+            track_index=track_index,
+            device_index=device_index,
+            chain_index=chain_index,
+            name=name,
+            in_note=in_note,
+            out_note=out_note,
+            choke_group=choke_group,
+        ),
+    )
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def get_plugin_info(
+    track_index: TrackIndex,
+    device_index: DeviceIndex,
+    track_type: TrackType = "track",
+) -> dict:
+    """Read a third-party VST/AU PluginDevice's preset list (up to 500), current preset, and editor state."""
+    return get_ableton_connection().send_command(
+        "get_plugin_info",
+        {"track_index": track_index, "device_index": device_index, "track_type": track_type},
+    )
+
+
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+def set_plugin_state(
+    track_index: TrackIndex,
+    device_index: DeviceIndex,
+    preset_index: Annotated[int | None, Field(ge=0)] = None,
+    preset_name: str | None = None,
+    editor_open: bool | None = None,
+    track_type: TrackType = "track",
+) -> dict:
+    """Switch a VST/AU PluginDevice's preset (`preset_index` or `preset_name`) and/or GUI window (`editor_open`)."""
+    return get_ableton_connection().send_command(
+        "set_plugin_state",
+        params(
+            track_index=track_index,
+            device_index=device_index,
+            preset_index=preset_index,
+            preset_name=preset_name,
+            editor_open=editor_open,
+            track_type=track_type,
+        ),
+    )

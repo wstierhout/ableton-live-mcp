@@ -1,299 +1,293 @@
-"""Track lifecycle and mixer tools (volume, pan, mute, solo, sends)."""
+"""Track lifecycle, inspection, routing, mixer, and device-deletion tools."""
 
-import json
+from typing import Annotated, Literal
 
-from mcp.server.fastmcp import Context
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from ..app import mcp
 from ..connection import get_ableton_connection
-from ._util import CrossfadeAssignment, PanValue, ToggleState, TrackIndex, TrackInsertIndex
+from ._util import (
+    ColorIndex,
+    CrossfadeAssignment,
+    DeviceIndex,
+    OptionalDisplayName,
+    OptionalToggleState,
+    PanValue,
+    TrackIndex,
+    TrackInsertIndex,
+    TrackType,
+    params,
+    run_settings_commands,
+)
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True))
-def get_track_info(ctx: Context, track_index: TrackIndex) -> str:
-    """Return detailed state for one regular track without modifying the set.
+def get_track_info(
+    track_index: TrackIndex | None = None,
+    track_type: TrackType = "track",
+    include_empty_slots: Annotated[
+        bool,
+        Field(description="Include empty clip slots in clip_slots (default false = compact)."),
+    ] = False,
+    include_routing: Annotated[
+        bool,
+        Field(description="Also include track input/output routing options and monitoring state."),
+    ] = False,
+    include_meters: Annotated[
+        bool,
+        Field(description="Also include normalized, smoothed output meters (0-1, not LUFS/dBFS)."),
+    ] = False,
+    include_group: Annotated[
+        bool,
+        Field(description="Also include group/fold state and parent group name."),
+    ] = False,
+) -> dict:
+    """Inspect a regular track, return tracks, or Master without modifying the set.
 
-    Includes name/type, mixer and arm/mute/solo state, sends, freeze/color state,
-    playing/fired slot indices, every Session slot's basic clip state, and the
-    device-chain names/types. Use get_session_info for global transport state,
-    get_device_parameters for parameter values, or get_clip_info for full clip
-    properties.
-    """
-    ableton = get_ableton_connection()
-    result = ableton.send_command("get_track_info", {"track_index": track_index})
-    return json.dumps(result, indent=2)
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def create_midi_track(ctx: Context, index: int = -1) -> str:
-    """
-    Create a new MIDI track in the Ableton session.
-
-    Parameters:
-    - index: The index to insert the track at (-1 = end of list)
-    """
-    ableton = get_ableton_connection()
-    result = ableton.send_command("create_midi_track", {"index": index})
-    return f"Created new MIDI track: {result.get('name', 'unknown')}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def set_track_name(ctx: Context, track_index: int, name: str) -> str:
-    """
-    Set the name of a track.
-
-    Parameters:
-    - track_index: The index of the track to rename
-    - name: The new name for the track
-    """
-    ableton = get_ableton_connection()
-    result = ableton.send_command("set_track_name", {"track_index": track_index, "name": name})
-    return f"Renamed track to: {result.get('name', name)}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
-def delete_track(ctx: Context, track_index: int) -> str:
-    """Delete a track. NOTE: indices of all later tracks shift down by one."""
-    result = get_ableton_connection().send_command("delete_track", {"track_index": track_index})
-    return f"Track deleted. Remaining tracks: {result.get('track_count')}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def set_track_volume(ctx: Context, track_index: int, volume: float) -> str:
-    """Set track volume. Range 0.0-1.0 where 0.85 = 0 dB (unity gain)."""
-    result = get_ableton_connection().send_command(
-        "set_track_volume", {"track_index": track_index, "volume": volume}
+    - track_type='track' (default, requires `track_index`): name/type, mixer,
+      sends, populated Session clip_slots, device chain, plus optional routing,
+      meters, and group info.
+    - track_type='return': lists all return tracks (or filters to `track_index`).
+    - track_type='master': returns Master volume/pan and smoothed output meters."""
+    conn = get_ableton_connection()
+    if track_type == "return":
+        returns = conn.send_command("get_return_tracks")
+        if track_index is not None:
+            items = returns.get("return_tracks", [])
+            if track_index >= len(items):
+                raise IndexError(f"Return track index {track_index} out of range")
+            return items[track_index]
+        return returns
+    if track_type == "master":
+        session = conn.send_command("get_session_info")
+        result = dict(session.get("master_track", {"name": "Master"}))
+        result["meters"] = conn.send_command("get_master_meters")
+        return result
+    if track_index is None:
+        raise ValueError("track_index is required when track_type='track'")
+    result = conn.send_command(
+        "get_track_info",
+        params(
+            track_index=track_index,
+            include_empty_slots=True if include_empty_slots else None,
+        ),
     )
-    return f"Track {track_index} volume set to {result.get('volume')}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
-def set_track_pan(ctx: Context, track_index: TrackIndex, pan: PanValue) -> str:
-    """Set one regular track's stereo pan position; 0.0 is centered.
-
-    Live clamps the value to the track's native range. This changes mixer state,
-    not the audio file or clip content. Use set_master_device_parameter for a
-    device control, and set_crossfader for A/B crossfading.
-    """
-    result = get_ableton_connection().send_command(
-        "set_track_pan", {"track_index": track_index, "pan": pan}
-    )
-    return f"Track {track_index} pan set to {result.get('panning')}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
-def set_track_mute(ctx: Context, track_index: TrackIndex, mute: ToggleState) -> str:
-    """Set one regular track's mute state (`true` mutes; `false` unmutes).
-
-    Muting silences that track in Live but preserves its clips, devices, and
-    mixer settings. Use set_track_solo to audition a track relative to the rest,
-    or stop_clip when only Session clip playback should stop.
-    """
-    result = get_ableton_connection().send_command(
-        "set_track_mute", {"track_index": track_index, "mute": mute}
-    )
-    return f"Track {track_index} mute: {result.get('mute')}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
-def set_track_solo(ctx: Context, track_index: TrackIndex, solo: ToggleState) -> str:
-    """Set one regular track's solo state (`true` solos; `false` unsolos).
-
-    Solo changes monitoring relative to other tracks and does not alter clip or
-    device content. Other tracks may remain soloed, so clear them separately when
-    exclusive auditioning is required. Use set_track_mute to silence this track.
-    """
-    result = get_ableton_connection().send_command(
-        "set_track_solo", {"track_index": track_index, "solo": solo}
-    )
-    return f"Track {track_index} solo: {result.get('solo')}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def set_master_volume(ctx: Context, volume: float) -> str:
-    """Set the Main/Master track volume. Range 0.0-1.0 where 0.85 = 0 dB."""
-    result = get_ableton_connection().send_command("set_master_volume", {"volume": volume})
-    return f"Master volume set to {result.get('volume')}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def set_send(ctx: Context, track_index: int, send_index: int, value: float) -> str:
-    """Set a track's send level (send_index 0 = Return A, 1 = Return B, ...). Range 0.0-1.0."""
-    result = get_ableton_connection().send_command(
-        "set_send", {"track_index": track_index, "send_index": send_index, "value": value}
-    )
-    return f"Track {track_index} send {send_index} set to {result.get('value')}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def create_return_track(ctx: Context) -> str:
-    """Create a new return track (a send bus, e.g. for shared reverb or delay)."""
-    r = get_ableton_connection().send_command("create_return_track")
-    return f"Return track created. Total returns: {r.get('return_track_count')}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
-def delete_return_track(ctx: Context, return_index: int) -> str:
-    """Delete a return track by index (0 = Return A). Later returns shift down."""
-    r = get_ableton_connection().send_command("delete_return_track", {"return_index": return_index})
-    return f"Return track deleted. Total returns: {r.get('return_track_count')}"
+    if include_routing:
+        result["routing"] = conn.send_command("get_track_routing", {"track_index": track_index})
+    if include_meters:
+        result["meters"] = conn.send_command("get_track_meters", {"track_index": track_index})
+    if include_group:
+        result["group"] = conn.send_command("get_group_info", {"track_index": track_index})
+    return result
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False))
-def create_audio_track(ctx: Context, index: TrackInsertIndex = -1) -> str:
-    """Insert an empty audio track at a chosen position, or append with `-1`.
+def create_track(
+    kind: Literal["midi", "audio", "return", "take_lane"] = "midi",
+    index: TrackInsertIndex = -1,
+    track_index: Annotated[
+        TrackIndex | None,
+        Field(description="Target track index when kind='take_lane'."),
+    ] = None,
+    name: OptionalDisplayName = None,
+) -> dict:
+    """Create a new MIDI track, audio track, return track, or comping take lane.
 
-    Non-negative indices insert before the current track at that position and
-    shift it and later track indices up. Use create_midi_track for instruments
-    and MIDI clips, or create_return_track for a shared send-effect bus.
-    """
-    r = get_ableton_connection().send_command("create_audio_track", {"index": index})
-    return f"Audio track created. Total tracks: {r.get('track_count')}"
-
-
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def get_return_tracks(ctx: Context) -> str:
-    """List return tracks (index + name)."""
-    return json.dumps(get_ableton_connection().send_command("get_return_tracks"), indent=2)
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def set_track_color(ctx: Context, track_index: int, color_index: int) -> str:
-    """Set a track's color by index (0-69 in Live's palette)."""
-    get_ableton_connection().send_command(
-        "set_track_color", {"track_index": track_index, "color_index": color_index}
-    )
-    return f"Track {track_index} color set"
+    - kind='midi' | 'audio': inserts at `index` (-1 appends) and optionally
+      renames it when `name` is provided.
+    - kind='return': appends a new Return send bus.
+    - kind='take_lane': adds a comping take lane to `track_index`."""
+    conn = get_ableton_connection()
+    if kind == "take_lane":
+        if track_index is None:
+            raise ValueError("kind='take_lane' requires `track_index`")
+        if name is not None:
+            raise ValueError("kind='take_lane' does not accept `name`")
+        return conn.send_command("create_take_lane", {"track_index": track_index})
+    if kind == "return":
+        if name is not None:
+            raise ValueError("kind='return' does not support immediate rename")
+        return conn.send_command("create_return_track")
+    cmd = "create_midi_track" if kind == "midi" else "create_audio_track"
+    created = conn.send_command(cmd, {"index": index})
+    if name is not None and "index" in created:
+        conn.send_command(
+            "set_track_name",
+            params(
+                track_index=created["index"],
+                name=name,
+                expected_track_id=created.get("id"),
+            ),
+        )
+        created["name"] = name
+    return created
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False))
-def duplicate_track(ctx: Context, track_index: TrackIndex) -> str:
+def duplicate_track(track_index: TrackIndex) -> dict:
     """Insert a copy of one regular track, including its devices and clips.
 
-    This creates new content and increases the track count; later track indices
-    shift to make room. Use duplicate_scene for a Session row or duplicate_clip_to
-    for one clip. Rename or edit the copy to create a variation.
-    """
-    r = get_ableton_connection().send_command("duplicate_track", {"track_index": track_index})
-    return f"Track duplicated. Total tracks: {r.get('track_count')}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def set_track_arm(ctx: Context, track_index: int, arm: bool) -> str:
-    """Arm or disarm a track for recording (fails on tracks that can't be armed,
-    e.g. group/return tracks)."""
-    result = get_ableton_connection().send_command(
-        "set_track_arm", {"track_index": track_index, "arm": arm}
-    )
-    return f"Track {track_index} arm: {result.get('arm')}"
-
-
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def get_track_meters(ctx: Context, track_index: int) -> str:
-    """Read a track's output level meters (post-fader): left/right 0.0-1.0ish
-    (0.85 ≈ 0 dB, like faders). Poll during playback to judge balance/clipping -
-    this is how you 'listen' without exporting."""
-
-    r = get_ableton_connection().send_command("get_track_meters", {"track_index": track_index})
-    return json.dumps(r)
-
-
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def get_master_meters(ctx: Context) -> str:
-    """Read the Master track's output meters - values pinned near 1.0 during
-    playback mean the master is clipping; pull set_master_volume down."""
-
-    r = get_ableton_connection().send_command("get_master_meters")
-    return json.dumps(r)
-
-
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def get_track_routing(ctx: Context, track_index: int) -> str:
-    """Read a track's input/output routing (current + all available options)
-    and monitoring state (0=In, 1=Auto, 2=Off). Routing options are identified
-    by display_name - use those strings with set_track_routing."""
-
-    r = get_ableton_connection().send_command("get_track_routing", {"track_index": track_index})
-    return json.dumps(r, indent=2)
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def set_track_routing(ctx: Context, track_index: int, field: str, display_name: str) -> str:
-    """Set track routing by display name. field: input_routing_type |
-    output_routing_type | input_routing_channel | output_routing_channel.
-    Enables sidechain sources, bus routing, and resampling (route a track's
-    output into another track's input, arm, record). Get options from
-    get_track_routing first."""
-    r = get_ableton_connection().send_command(
-        "set_track_routing",
-        {"track_index": track_index, "field": field, "display_name": display_name},
-    )
-    return f"{field} = {r.get(field)}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def set_track_monitoring(ctx: Context, track_index: int, state: int) -> str:
-    """Set input monitoring: 0=In (always hear input), 1=Auto, 2=Off.
-    Required for resampling/bounce workflows."""
-    r = get_ableton_connection().send_command(
-        "set_track_monitoring", {"track_index": track_index, "state": state}
-    )
-    return f"Monitoring: {r.get('monitoring')}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def set_crossfader(ctx: Context, value: float) -> str:
-    """Set the master crossfader (-1.0 = full A, 0 = center, 1.0 = full B)."""
-    r = get_ableton_connection().send_command("set_crossfader", {"value": value})
-    return f"Crossfader: {r.get('crossfader')}"
+    Increases track count and shifts later track indices up by one."""
+    return get_ableton_connection().send_command("duplicate_track", {"track_index": track_index})
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
-def set_crossfade_assign(ctx: Context, track_index: TrackIndex, assign: CrossfadeAssignment) -> str:
-    """Assign one regular track to crossfader side A, neither side, or side B.
+def set_track_settings(
+    track_index: TrackIndex | None = None,
+    track_type: Literal["track", "master"] = "track",
+    name: OptionalDisplayName = None,
+    volume: Annotated[
+        float | None, Field(ge=0, le=1, description="Fader volume 0.0-1.0 where 0.85 = 0 dB unity.")
+    ] = None,
+    pan: PanValue | None = None,
+    mute: OptionalToggleState = None,
+    solo: OptionalToggleState = None,
+    arm: OptionalToggleState = None,
+    color_index: ColorIndex | None = None,
+    monitoring: Annotated[
+        int | None, Field(ge=0, le=2, description="Input monitoring: 0=In, 1=Auto, 2=Off.")
+    ] = None,
+    crossfade_assign: CrossfadeAssignment | None = None,
+    folded: Annotated[
+        bool | None, Field(description="Fold (true) or unfold (false) a group track.")
+    ] = None,
+    sends: Annotated[
+        dict[int, float] | None,
+        Field(description="Map of send_index (0=Return A) -> send level 0.0-1.0."),
+    ] = None,
+    input_routing_type: str | None = None,
+    input_routing_channel: str | None = None,
+    output_routing_type: str | None = None,
+    output_routing_channel: str | None = None,
+    crossfader: Annotated[
+        float | None,
+        Field(ge=-1, le=1, description="Master A/B crossfader when track_type='master'."),
+    ] = None,
+    expected_track_id: Annotated[
+        str | None,
+        Field(description="Optional stable track id from get_session_snapshot to guard edits."),
+    ] = None,
+) -> dict:
+    """Update one or more mixer, routing, or display properties on a track (or Master) in one call.
 
-    This configures which side affects the track; it does not move the crossfader
-    or change track volume immediately. Use set_crossfader afterward to blend the
-    A/B groups. Repeating the same assignment has no additional effect.
-    """
-    r = get_ableton_connection().send_command(
-        "set_crossfade_assign", {"track_index": track_index, "assign": assign}
-    )
-    return f"Crossfade assign: {r.get('crossfade_assign')}"
+    Omitted fields stay unchanged. For track_type='master', supports `volume`
+    and `crossfader`. Get valid routing display names from
+    get_track_info(track_index, include_routing=true)."""
+    conn = get_ableton_connection()
+    if track_type == "master":
+        track_only = [
+            k
+            for k, v in (
+                ("name", name),
+                ("pan", pan),
+                ("mute", mute),
+                ("solo", solo),
+                ("arm", arm),
+                ("color_index", color_index),
+                ("monitoring", monitoring),
+                ("crossfade_assign", crossfade_assign),
+                ("folded", folded),
+                ("sends", sends),
+                ("input_routing_type", input_routing_type),
+                ("input_routing_channel", input_routing_channel),
+                ("output_routing_type", output_routing_type),
+                ("output_routing_channel", output_routing_channel),
+            )
+            if v is not None
+        ]
+        if track_only:
+            raise ValueError(
+                f"track_type='master' supports only volume and crossfader; got {', '.join(track_only)}"
+            )
+        cmds: list[tuple[str, dict]] = []
+        if volume is not None:
+            cmds.append(("set_master_volume", {"volume": volume}))
+        if crossfader is not None:
+            cmds.append(("set_crossfader", {"value": crossfader}))
+        return run_settings_commands(conn, cmds, context={"track_type": "master"})
+
+    if track_index is None:
+        raise ValueError("track_index is required when track_type='track'")
+    if crossfader is not None:
+        raise ValueError(
+            "crossfader is a Master setting; use track_type='master' or set_session_settings"
+        )
+
+    base = params(track_index=track_index, expected_track_id=expected_track_id)
+    cmds = []
+    if name is not None:
+        cmds.append(("set_track_name", {**base, "name": name}))
+    if volume is not None:
+        cmds.append(("set_track_volume", {**base, "volume": volume}))
+    if pan is not None:
+        cmds.append(("set_track_pan", {**base, "pan": pan}))
+    if mute is not None:
+        cmds.append(("set_track_mute", {**base, "mute": mute}))
+    if solo is not None:
+        cmds.append(("set_track_solo", {**base, "solo": solo}))
+    if arm is not None:
+        cmds.append(("set_track_arm", {**base, "arm": arm}))
+    if color_index is not None:
+        cmds.append(("set_track_color", {**base, "color_index": color_index}))
+    if monitoring is not None:
+        cmds.append(("set_track_monitoring", {**base, "state": monitoring}))
+    if crossfade_assign is not None:
+        cmds.append(("set_crossfade_assign", {**base, "assign": crossfade_assign}))
+    if folded is not None:
+        cmds.append(("set_fold_state", {**base, "folded": folded}))
+    if sends is not None:
+        for send_idx, val in sends.items():
+            cmds.append(("set_send", {**base, "send_index": int(send_idx), "value": float(val)}))
+    for field_name, display_name in (
+        ("input_routing_type", input_routing_type),
+        ("input_routing_channel", input_routing_channel),
+        ("output_routing_type", output_routing_type),
+        ("output_routing_channel", output_routing_channel),
+    ):
+        if display_name is not None:
+            cmds.append(
+                ("set_track_routing", {**base, "field": field_name, "display_name": display_name})
+            )
+    return run_settings_commands(conn, cmds, context={"track_index": track_index})
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
-def delete_device(ctx: Context, track_index: int, device_index: int) -> str:
-    """Delete a device from a track's chain by its position (0-based). Shifts the
-    indices of later devices, so re-read the chain afterwards."""
-    r = get_ableton_connection().send_command(
-        "delete_device", {"track_index": track_index, "device_index": device_index}
+def delete_track(
+    track_index: TrackIndex,
+    track_type: Literal["track", "return"] = "track",
+    expected_track_id: str | None = None,
+) -> dict:
+    """Delete a regular track (and its Session & Arrangement content) or a return track.
+
+    Inspect get_arrangement_clips before deleting a regular track, and pass
+    `expected_track_id` from get_session_snapshot to refuse a stale index.
+    Later track indices shift down by one."""
+    conn = get_ableton_connection()
+    if track_type == "return":
+        return conn.send_command("delete_return_track", {"return_index": track_index})
+    return conn.send_command(
+        "delete_track", params(track_index=track_index, expected_track_id=expected_track_id)
     )
-    return f"Deleted device; '{r.get('track')}' now has {r.get('device_count')} devices"
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def create_take_lane(ctx: Context, track_index: int) -> str:
-    """Add a take lane to a track (for comping multiple recorded takes on one
-    track). Returns the new take-lane count."""
-    r = get_ableton_connection().send_command("create_take_lane", {"track_index": track_index})
-    return f"'{r.get('track')}' now has {r.get('take_lane_count')} take lanes"
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
+def delete_device(
+    track_index: TrackIndex,
+    device_index: DeviceIndex,
+    track_type: TrackType = "track",
+) -> dict:
+    """Delete a device from a regular track, return track, or Master chain (0-based).
 
-
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def get_group_info(ctx: Context, track_index: int) -> str:
-    """Report a track's group state: whether it is a foldable group track, whether
-    it is inside a group, its fold state, and its parent group's name."""
-    r = get_ableton_connection().send_command("get_group_info", {"track_index": track_index})
-    return json.dumps(r, indent=2)
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def set_fold_state(ctx: Context, track_index: int, folded: bool = True) -> str:
-    """Fold (collapse) or unfold a group track. Errors if the track is not a group
-    track (see get_group_info)."""
-    r = get_ableton_connection().send_command(
-        "set_fold_state", {"track_index": track_index, "folded": folded}
+    Shifts indices of later devices down by one, so re-read the chain afterwards."""
+    conn = get_ableton_connection()
+    if track_type != "track":
+        conn.require_capability("unified_device_targets")
+    return conn.send_command(
+        "delete_device",
+        params(
+            track_index=track_index,
+            device_index=device_index,
+            track_type=track_type if track_type != "track" else None,
+        ),
     )
-    return f"'{r.get('name')}' fold_state: {r.get('fold_state')}"

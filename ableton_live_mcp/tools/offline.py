@@ -2,15 +2,11 @@
 
 An ``.als`` file is gzip-compressed XML whose element layout shifts between Live
 versions and is not officially documented, so parsing is best-effort and
-tolerant: missing fields become ``None`` rather than raising. These tools read a
-file path directly (no socket, no Ableton), so an agent can inspect a saved set,
-diff two versioned ``_vN.als`` files, or lint a set for unfinished work with Live
-closed. Treat results as a summary, not a faithful round-trip of the project.
+tolerant: missing fields become ``None`` rather than raising.
 """
 
-import json
+from typing import Literal
 
-from mcp.server.fastmcp import Context
 from mcp.types import ToolAnnotations
 
 from ..app import mcp
@@ -31,19 +27,27 @@ def _track_brief(t):
     }
 
 
-# ── tools ──
-
-
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
-def als_summary(ctx: Context, path: str) -> str:
-    """Summarize a saved .als file WITHOUT Live running: version/creator, tempo,
-    time signature, and each track's kind, name, mute/solo, device names, clip
-    count, and note count. `path` is a filesystem path to a .als file."""
-    data, err = _load(path)
+def inspect_als(
+    path: str,
+    view: Literal["summary", "tracks", "details", "midi", "unfinished"] = "summary",
+    track_index: int | None = None,
+    refresh: bool = False,
+) -> dict:
+    """Inspect a saved .als project file WITHOUT Ableton Live running.
+
+    - view='summary' (default): Live version, tempo, meter, track/scene counts, track briefs.
+    - view='tracks': every track with its clip metadata (name, MIDI/audio, bounds, sample path).
+    - view='details': locators plus each track's fader volume, pan, and automation lane count.
+    - view='midi' (requires `track_index`): extract MIDI note dicts for one track (<=32,000 notes).
+    - view='unfinished': heuristic observations (unrecognized master dynamics, empty tracks/clips, muted)."""
+    need_notes = view == "midi"
+    data, err = _load(path, include_notes=need_notes, refresh=refresh)
     if err:
         raise ValueError(err)
-    return json.dumps(
-        {
+
+    if view == "summary":
+        return {
             "path": data["path"],
             "creator": data["creator"],
             "live_version": data["minor_version"],
@@ -52,145 +56,62 @@ def als_summary(ctx: Context, path: str) -> str:
             "track_count": len(data["tracks"]),
             "scene_count": len(data["scenes"]),
             "tracks": [_track_brief(t) for t in data["tracks"]],
-        },
-        indent=2,
-    )
-
-
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
-def als_list_tracks(ctx: Context, path: str) -> str:
-    """List every track in a saved .als file with its clips (name, MIDI/audio,
-    start, length, looping, sample path, note count). No Live required."""
-    data, err = _load(path)
-    if err:
-        raise ValueError(err)
-    tracks = []
-    for t in data["tracks"]:
-        entry = _track_brief(t)
-        entry["clips"] = [
-            {
-                k: c[k]
-                for k in (
-                    "name",
-                    "is_midi",
-                    "start",
-                    "length",
-                    "looping",
-                    "sample_path",
-                    "note_count",
-                )
-            }
-            for c in t["clips"]
-        ]
-        tracks.append(entry)
-    return json.dumps({"path": data["path"], "tracks": tracks}, indent=2)
-
-
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
-def als_extract_midi(ctx: Context, path: str, track_index: int) -> str:
-    """Extract MIDI notes from a track in a saved .als file, as
-    {pitch,start,duration,velocity} dicts per clip. `track_index` is the track's
-    position in the set (see als_summary). No Live required."""
-    data, err = _load(path)
-    if err:
-        raise ValueError(err)
-    match = next((t for t in data["tracks"] if t["index"] == track_index), None)
-    if match is None:
-        raise ValueError(
-            f"No track at index {track_index}; the set has {len(data['tracks'])} tracks."
-        )
-    clips = [
-        {"name": c["name"], "start": c["start"], "length": c["length"], "notes": c["notes"]}
-        for c in match["clips"]
-        if c["is_midi"]
-    ]
-    return json.dumps({"track": match["name"], "clips": clips}, indent=2)
-
-
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
-def als_diff(ctx: Context, path_a: str, path_b: str) -> str:
-    """Diff two saved .als files (e.g. song_v4.als vs song_v5.als) offline:
-    tempo/time-signature changes, tracks added/removed by name, and per-track
-    deltas in device chain, clip count, note count, and mute state. Great for
-    logging what changed between versions."""
-    a, err_a = _load(path_a)
-    if err_a:
-        raise ValueError(err_a)
-    b, err_b = _load(path_b)
-    if err_b:
-        raise ValueError(err_b)
-
-    changes = {}
-    if a["tempo"] != b["tempo"]:
-        changes["tempo"] = {"from": a["tempo"], "to": b["tempo"]}
-    if a["time_signature"] != b["time_signature"]:
-        changes["time_signature"] = {"from": a["time_signature"], "to": b["time_signature"]}
-
-    by_name_a = _keyed_by_name(a["tracks"])
-    by_name_b = _keyed_by_name(b["tracks"])
-    changes["tracks_added"] = [n for n in by_name_b if n not in by_name_a]
-    changes["tracks_removed"] = [n for n in by_name_a if n not in by_name_b]
-
-    modified = []
-    for name in by_name_a.keys() & by_name_b.keys():
-        ta, tb = by_name_a[name], by_name_b[name]
-        delta = {}
-        da = [d["name"] for d in ta["devices"]]
-        db = [d["name"] for d in tb["devices"]]
-        if da != db:
-            delta["devices"] = {"from": da, "to": db}
-        if len(ta["clips"]) != len(tb["clips"]):
-            delta["clip_count"] = {"from": len(ta["clips"]), "to": len(tb["clips"])}
-        if ta["note_count"] != tb["note_count"]:
-            delta["note_count"] = {"from": ta["note_count"], "to": tb["note_count"]}
-        if ta["muted"] != tb["muted"]:
-            delta["muted"] = {"from": ta["muted"], "to": tb["muted"]}
-        for field in ("volume", "pan", "automation_lanes"):
-            va, vb = ta.get(field), tb.get(field)
-            if va != vb and not (va is None and vb is None):
-                delta[field] = {"from": va, "to": vb}
-        if delta:
-            modified.append({"track": name, **delta})
-    changes["tracks_modified"] = modified
-    if a.get("locators") != b.get("locators"):
-        changes["locators"] = {"from": a.get("locators"), "to": b.get("locators")}
-    return json.dumps({"a": path_a, "b": path_b, "changes": changes}, indent=2)
-
-
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
-def als_details(ctx: Context, path: str) -> str:
-    """Read mixing and arrangement detail from a saved .als, offline: the set's
-    locators (name + beat time) and each track's fader volume, pan, and number of
-    automation lanes. Complements als_summary for reviewing a mix without Live."""
-    data, err = _load(path)
-    if err:
-        raise ValueError(err)
-    tracks = [
-        {
-            "index": t["index"],
-            "name": t["name"],
-            "volume": t["volume"],
-            "pan": t["pan"],
-            "automation_lanes": t["automation_lanes"],
         }
-        for t in data["tracks"]
-    ]
-    return json.dumps(
-        {"path": data["path"], "locators": data["locators"], "tracks": tracks}, indent=2
-    )
 
+    if view == "tracks":
+        tracks = []
+        for t in data["tracks"]:
+            entry = _track_brief(t)
+            entry["clips"] = [
+                {
+                    k: c[k]
+                    for k in (
+                        "name",
+                        "is_midi",
+                        "start",
+                        "length",
+                        "looping",
+                        "sample_path",
+                        "note_count",
+                    )
+                }
+                for c in t["clips"]
+            ]
+            tracks.append(entry)
+        return {"path": data["path"], "tracks": tracks}
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
-def als_find_unfinished(ctx: Context, path: str) -> str:
-    """Lint a saved .als for likely-unfinished work, offline: no master
-    limiter/compressor, MIDI track with no instrument, MIDI clip with no notes,
-    empty audio track, or muted tracks. Returns machine-readable issues so an
-    agent can decide what to fix before rendering."""
-    data, err = _load(path)
-    if err:
-        raise ValueError(err)
+    if view == "details":
+        tracks = [
+            {
+                "index": t["index"],
+                "name": t["name"],
+                "volume": t["volume"],
+                "pan": t["pan"],
+                "automation_lanes": t["automation_lanes"],
+            }
+            for t in data["tracks"]
+        ]
+        return {"path": data["path"], "locators": data["locators"], "tracks": tracks}
+
+    if view == "midi":
+        if track_index is None:
+            raise ValueError("view='midi' requires `track_index`")
+        match = next((t for t in data["tracks"] if t["index"] == track_index), None)
+        if match is None:
+            raise ValueError(
+                f"No track at index {track_index}; the set has {len(data['tracks'])} tracks."
+            )
+        if match["note_count"] > 32000:
+            raise ValueError("Track exceeds the 32000-note export limit; use a smaller saved track")
+        clips = [
+            {"name": c["name"], "start": c["start"], "length": c["length"], "notes": c["notes"]}
+            for c in match["clips"]
+            if c["is_midi"]
+        ]
+        return {"track": match["name"], "clips": clips}
+
+    # view == "unfinished"
     issues = []
-
     master_devs = " ".join(
         d["name"].lower() + " " + d["kind"].lower()
         for d in (data["master"] or {}).get("devices", [])
@@ -199,19 +120,20 @@ def als_find_unfinished(ctx: Context, path: str) -> str:
         issues.append(
             {
                 "code": "no_master_dynamics",
-                "severity": "warn",
-                "message": "Master has no limiter or compressor.",
+                "severity": "info",
+                "message": "No master dynamics recognized by device name; dynamics may be "
+                "unneeded or provided by a plugin with a different name.",
             }
         )
-
     for t in data["tracks"]:
         if t["kind"] == "midi" and not t["devices"]:
             issues.append(
                 {
                     "code": "midi_no_instrument",
-                    "severity": "warn",
+                    "severity": "info",
                     "track": t["name"],
-                    "message": f"MIDI track '{t['name']}' has no instrument device.",
+                    "message": f"MIDI track '{t['name']}' has no devices; "
+                    "it may intentionally route MIDI elsewhere.",
                 }
             )
         if t["kind"] == "midi":
@@ -243,7 +165,74 @@ def als_find_unfinished(ctx: Context, path: str) -> str:
                     "message": f"Track '{t['name']}' is muted.",
                 }
             )
+    return {"path": data["path"], "issue_count": len(issues), "issues": issues}
 
-    return json.dumps(
-        {"path": data["path"], "issue_count": len(issues), "issues": issues}, indent=2
-    )
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+def als_diff(path_a: str, path_b: str) -> dict:
+    """Diff two saved .als files (e.g. song_v4.als vs song_v5.als) offline:
+    tempo/time-signature changes, tracks added/removed, and per-track deltas."""
+    a, err_a = _load(path_a, include_notes=False)
+    if err_a:
+        raise ValueError(err_a)
+    b, err_b = _load(path_b, include_notes=False)
+    if err_b:
+        raise ValueError(err_b)
+
+    changes: dict = {}
+    if a["tempo"] != b["tempo"]:
+        changes["tempo"] = {"from": a["tempo"], "to": b["tempo"]}
+    if a["time_signature"] != b["time_signature"]:
+        changes["time_signature"] = {"from": a["time_signature"], "to": b["time_signature"]}
+
+    by_name_a = _keyed_by_name(a["tracks"])
+    by_name_b = _keyed_by_name(b["tracks"])
+    labels = {key: key[0] for key in by_name_a | by_name_b if key[1] == 1}
+    used = set(labels.values())
+    for key in by_name_a | by_name_b:
+        if key not in labels:
+            suffix = key[1]
+            label = f"{key[0]} #{suffix}"
+            while label in used:
+                suffix += 1
+                label = f"{key[0]} #{suffix}"
+            labels[key] = label
+            used.add(label)
+    changes["tracks_added"] = [labels[n] for n in by_name_b if n not in by_name_a]
+    changes["tracks_removed"] = [labels[n] for n in by_name_a if n not in by_name_b]
+
+    modified = []
+    for name in by_name_a:
+        if name not in by_name_b:
+            continue
+        ta, tb = by_name_a[name], by_name_b[name]
+        delta = {}
+        da = [d["name"] for d in ta["devices"]]
+        db = [d["name"] for d in tb["devices"]]
+        if da != db:
+            delta["devices"] = {"from": da, "to": db}
+        if len(ta["clips"]) != len(tb["clips"]):
+            delta["clip_count"] = {"from": len(ta["clips"]), "to": len(tb["clips"])}
+        if ta["note_count"] != tb["note_count"]:
+            delta["note_count"] = {"from": ta["note_count"], "to": tb["note_count"]}
+        if ta["muted"] != tb["muted"]:
+            delta["muted"] = {"from": ta["muted"], "to": tb["muted"]}
+        for field in ("volume", "pan", "automation_lanes"):
+            va, vb = ta.get(field), tb.get(field)
+            if va != vb and not (va is None and vb is None):
+                delta[field] = {"from": va, "to": vb}
+        if delta:
+            modified.append(
+                {
+                    "track": labels[name],
+                    "name": name[0],
+                    "occurrence": name[1],
+                    "index_a": ta["index"],
+                    "index_b": tb["index"],
+                    **delta,
+                }
+            )
+    changes["tracks_modified"] = modified
+    if a.get("locators") != b.get("locators"):
+        changes["locators"] = {"from": a.get("locators"), "to": b.get("locators")}
+    return {"a": path_a, "b": path_b, "changes": changes}

@@ -11,7 +11,9 @@ from ableton_live_mcp._audio_decode import decode_and_measure
 from ableton_live_mcp.tools.audio_analysis import measure_audio
 
 
-def make_audio(path, container, codec, sample_format, values=(0.25, -0.5), samples=4800):
+def make_audio(
+    path, container, codec, sample_format, values=(0.25, -0.5), samples=4800, tone=False
+):
     with av.open(str(path), "w", format=container) as output:
         stream = output.add_stream(codec, rate=48000)
         if codec == "vorbis":
@@ -24,16 +26,19 @@ def make_audio(path, container, codec, sample_format, values=(0.25, -0.5), sampl
         types = {"flt": "f", "dbl": "d", "s16": "h", "s32": "i"}
         base = fmt.name.rstrip("p")
         code = types[base]
-        data = (
-            values
-            if base in ("flt", "dbl")
-            else tuple(int(v * 2 ** (fmt.bits - 1)) for v in values)
-        )
+        data = [
+            [v * math.sin(2 * math.pi * 440 * i / 48000) if tone else v for i in range(samples)]
+            for v in values
+        ]
+        if base not in ("flt", "dbl"):
+            data = [[int(v * 2 ** (fmt.bits - 1)) for v in channel] for channel in data]
         if fmt.is_planar:
-            for plane, value in zip(frame.planes, data):
-                plane.update(struct.pack("=" + code, value) * samples)
+            for plane, channel in zip(frame.planes, data):
+                plane.update(struct.pack("=" + code * samples, *channel))
         else:
-            frame.planes[0].update(struct.pack("=" + code * 2, *data) * samples)
+            frame.planes[0].update(
+                struct.pack("=" + code * samples * 2, *(v for pair in zip(*data) for v in pair))
+            )
         for packet in stream.encode(frame):
             output.mux(packet)
         for packet in stream.encode(None):
@@ -80,14 +85,19 @@ def test_lossless_formats_and_channels(tmp_path, extension, container, codec, fm
     ],
 )
 def test_compressed_formats_measure_decoded_audio(tmp_path, extension, container, codec, fmt):
-    path = make_audio(tmp_path / f"compressed.{extension}", container, codec, fmt)
+    path = make_audio(
+        tmp_path / f"compressed.{extension}", container, codec, fmt, samples=12000, tone=True
+    )
     result = measure_audio(path)
     assert result["codec"]
     assert result["bit_depth"] is None
     assert not result["partial"]
     assert result["analyzed_seconds"] > 0
     assert len(result["channels"]) == 2
-    assert all(math.isfinite(c["rms_dbfs"]) for c in result["channels"])
+    # A sine's RMS is amplitude/sqrt(2); allow codec padding/loss, not swapped channels.
+    assert [c["rms_dbfs"] for c in result["channels"]] == pytest.approx(
+        [-15.0515, -9.0309], abs=1.5
+    )
     assert "Lossy decoding" in result["limitations"]
 
 
@@ -150,17 +160,124 @@ def test_sample_budget_reports_partial_result(tmp_path, monkeypatch):
     assert result["analyzed_seconds"] == 24 / 48000
 
 
-def test_rate_and_channel_limits_are_enforced_before_decoding(tmp_path):
+@pytest.mark.parametrize("rate,layout,channels", [(48000, "7.1.4", 12), (768000, "stereo", 2)])
+def test_unsupported_rates_and_channel_counts_are_rejected(tmp_path, rate, layout, channels):
     path = tmp_path / "too-many.wav"
     with av.open(str(path), "w", format="wav") as output:
-        stream = output.add_stream("pcm_f32le", rate=48000)
-        stream.layout = "7.1.4"
-        frame = av.AudioFrame(format="flt", layout="7.1.4", samples=48)
-        frame.sample_rate = 48000
-        frame.planes[0].update(bytes(48 * 12 * 4))
+        stream = output.add_stream("pcm_f32le", rate=rate)
+        stream.layout = layout
+        frame = av.AudioFrame(format="flt", layout=layout, samples=48)
+        frame.sample_rate = rate
+        frame.planes[0].update(bytes(48 * channels * 4))
         for packet in stream.encode(frame):
             output.mux(packet)
         for packet in stream.encode(None):
             output.mux(packet)
     with pytest.raises(ValueError, match="1–8 channels"):
         measure_audio(path)
+
+
+def test_start_seconds_slicing_and_compare_across_pcm_and_decoded(tmp_path):
+    import array
+    import wave
+
+    from ableton_live_mcp.tools.audio_analysis import compare_audio_files
+
+    sr = 48000
+    # 2 s PCM WAV: 0..1 s = 120 Hz bass @ 0.15, 1..2 s = 1000 Hz mid @ 0.60
+    pcm_path = tmp_path / "two_sections.wav"
+    samples = array.array("h")
+    for i in range(sr):
+        v = int(round(0.15 * math.sin(2 * math.pi * 120 * i / sr) * 32767))
+        samples.extend((v, v))
+    for i in range(sr):
+        v = int(round(0.60 * math.sin(2 * math.pi * 1000 * i / sr) * 32767))
+        samples.extend((v, v))
+    with wave.open(str(pcm_path), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(samples.tobytes())
+
+    first = measure_audio(pcm_path, max_seconds=1.0, start_seconds=0.0)
+    second = measure_audio(pcm_path, max_seconds=1.0, start_seconds=1.0)
+    assert first["partial"] and second["partial"]
+    assert first["start_seconds"] == 0.0 and second["start_seconds"] == 1.0
+    assert first["spectrum"]["dominant_band"] == "bass"
+    assert second["spectrum"]["dominant_band"] == "mid"
+
+    cmp = compare_audio_files(
+        str(pcm_path), str(pcm_path), max_seconds=1.0, start_seconds_a=0.0, start_seconds_b=1.0
+    )
+    assert cmp["delta"]["lufs_delta_lu"] > 8.0
+    assert cmp["delta"]["band_deltas"]["mid"]["loudness_matched_delta_db"] > 10.0
+
+    # PyAV float32 WAV path slicing + past-EOF error
+    flt_path = make_audio(tmp_path / "flt.wav", "wav", "pcm_f32le", "flt", (0.25, -0.5), 9600)
+    sliced = measure_audio(flt_path, max_seconds=0.1, start_seconds=0.1)
+    assert sliced["partial"] and sliced["start_seconds"] == pytest.approx(0.1)
+    assert sliced["analyzed_seconds"] == pytest.approx(0.1)
+    for bad_start in (-0.1, float("nan"), 10.0):
+        with pytest.raises(ValueError, match="start_seconds"):
+            measure_audio(pcm_path, max_seconds=0.5, start_seconds=bad_start)
+        with pytest.raises(ValueError, match="start_seconds"):
+            measure_audio(flt_path, max_seconds=0.5, start_seconds=bad_start)
+
+
+def test_visualize_audio_file_returns_valid_png_over_mcp_for_pcm_float_and_short(tmp_path):
+    import array
+    import asyncio
+    import base64
+    import wave
+
+    from ableton_live_mcp import tools as _tools  # noqa: F401
+    from ableton_live_mcp.app import mcp
+
+    sr = 48000
+    # 1) Standard 1 s stereo PCM WAV
+    pcm_path = tmp_path / "tone.wav"
+    samples = array.array("h")
+    for i in range(sr):
+        v = int(round(0.5 * math.sin(2 * math.pi * 660 * i / sr) * 32767))
+        samples.extend((v, v))
+    with wave.open(str(pcm_path), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(samples.tobytes())
+
+    # 2) Float32 WAV (PyAV worker path)
+    flt_path = make_audio(
+        tmp_path / "flt_tone.wav", "wav", "pcm_f32le", "flt", (0.4, 0.4), 9600, tone=True
+    )
+
+    # 3) Tiny 10 ms one-shot (< 2048 FFT window)
+    short_path = tmp_path / "tiny.wav"
+    with wave.open(str(short_path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(array.array("h", [12000] * 480).tobytes())
+
+    for path, start_s, dur_s in (
+        (pcm_path, 0.25, 0.5),
+        (flt_path, 0.05, 0.1),
+        (short_path, 0.0, 1.0),
+    ):
+        res = asyncio.run(
+            mcp.call_tool(
+                "visualize_audio_file",
+                {"path": str(path), "start_seconds": start_s, "duration_seconds": dur_s},
+            )
+        )
+        assert not res.isError, res
+        assert len(res.content) == 2
+        assert res.content[0].type == "text"
+        assert res.content[1].type == "image" and res.content[1].mimeType == "image/png"
+        png = base64.b64decode(res.content[1].data)
+        assert png[:8] == b"\x89PNG\r\n\x1a\n"
+        width, height = struct.unpack(">II", png[16:24])
+        meta = res.structuredContent["data"]
+        assert (width, height) == (meta["image_width"], meta["image_height"])
+        assert meta["png_bytes"] == len(png)
+        assert meta["start_seconds"] == pytest.approx(start_s, abs=1e-3)

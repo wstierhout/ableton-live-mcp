@@ -9,9 +9,6 @@ perceptual (0.5 is NOT half the audible amount) - always read the display value
 after setting a `curve` parameter rather than assuming proportionality.
 """
 
-import json
-
-from mcp.server.fastmcp import Context
 from mcp.types import ToolAnnotations
 
 from ..app import mcp
@@ -157,13 +154,12 @@ DEVICE_KB = {
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def describe_device(ctx: Context, device_name: str) -> str:
-    """Return curated guidance for a common Ableton native device: which parameters
-    matter, their units (note `curve` = perceptual, not proportional), sensible
-    values, and mixing tips. `device_name` is case-insensitive (e.g. "EQ Eight",
-    "Compressor", "Glue Compressor", "Reverb", "Auto Filter", "Saturator",
-    "Utility", "Limiter", "Delay"). Pair with get_device_parameters for the live
-    indices and ranges."""
+def describe_device(device_name: str | None = None) -> dict:
+    """Return curated guidance for an Ableton native device (key parameters, units,
+    sensible starting values, mixing tips). Omit `device_name` to list all
+    devices in the knowledge base. Pair with get_device_parameters for live ranges."""
+    if device_name is None:
+        return {"devices": sorted(DEVICE_KB)}
     key = device_name.strip().lower()
     entry = DEVICE_KB.get(key)
     if entry is None:
@@ -174,10 +170,4 @@ def describe_device(ctx: Context, device_name: str) -> str:
             raise ValueError(
                 f"No knowledge-base entry for '{device_name}'. Known: {sorted(DEVICE_KB)}"
             )
-    return json.dumps({"device": key, **entry}, indent=2)
-
-
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def list_known_devices(ctx: Context) -> str:
-    """List the devices that describe_device has curated guidance for."""
-    return json.dumps({"devices": sorted(DEVICE_KB)}, indent=2)
+    return {"device": key, **entry}

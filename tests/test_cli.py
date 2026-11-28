@@ -47,10 +47,32 @@ def test_uninstall_preserves_recovery_and_refuses_foreign_script(tmp_path):
 
 def test_doctor_requires_running_and_installed_version_match(tmp_path, monkeypatch, capsys):
     cli.install(tmp_path)
+    capsys.readouterr()
+    monkeypatch.setattr(cli, "_probe", lambda: {"tempo": 120})
+    assert cli.doctor(tmp_path, json_output=True) == 1
+    origin = json.loads(capsys.readouterr().out)["running_script_origin"]
+    assert origin == "unknown_or_other_project"
     monkeypatch.setattr(cli, "_probe", lambda: {"tempo": 120, "bridge_version": "old"})
     assert cli.doctor(tmp_path, json_output=True) == 1
-    capsys.readouterr()
+    assert json.loads(capsys.readouterr().out)["running_script_origin"] == "mcp-server-ableton-live"
     monkeypatch.setattr(cli, "_probe", lambda: {"tempo": 120, "bridge_version": __version__})
+    assert cli.doctor(tmp_path, json_output=True) == 1
+    capsys.readouterr()
+    monkeypatch.setattr(
+        cli, "_probe", lambda: {"tempo": 120, "bridge_version": __version__, "bridge_protocol": 2}
+    )
+    assert cli.doctor(tmp_path, json_output=True) == 1
+    capsys.readouterr()
+    monkeypatch.setattr(
+        cli,
+        "_probe",
+        lambda: {
+            "tempo": 120,
+            "bridge_version": __version__,
+            "bridge_protocol": 2,
+            "bridge_sha256": cli.hashlib.sha256(cli._remote_script_source()).hexdigest(),
+        },
+    )
     assert cli.doctor(tmp_path, json_output=True) == 0
     assert json.loads(capsys.readouterr().out)["ok"] is True
     cli._target(tmp_path).write_bytes(b"old script on disk")

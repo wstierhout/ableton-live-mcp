@@ -7,6 +7,7 @@ import os
 import platform
 import socket
 import tempfile
+import time
 from importlib import resources
 from pathlib import Path
 
@@ -101,9 +102,14 @@ def uninstall(user_library=None):
 def _probe():
     with socket.create_connection((ABLETON_HOST, ABLETON_PORT), timeout=3) as connection:
         connection.settimeout(15)
+        deadline = time.monotonic() + 15
         connection.sendall(b'{"type":"get_session_info","params":{}}')
         data = bytearray()
         while len(data) < 1024 * 1024:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Bridge diagnostic deadline exceeded")
+            connection.settimeout(remaining)
             chunk = connection.recv(8192)
             if not chunk:
                 break
@@ -138,11 +144,25 @@ def doctor(user_library=None, json_output=False):
     }
     try:
         live = _probe()
+        running_matches = (
+            live.get("bridge_version") == __version__
+            and live.get("bridge_protocol", 1) >= 2
+            and live.get("bridge_sha256") == report["expected_sha256"]
+        )
         report.update(
             reachable=True,
             live_version=live.get("live_version"),
             running_script_version=live.get("bridge_version"),
-            running_script_matches=live.get("bridge_version") == __version__,
+            running_script_sha256=live.get("bridge_sha256"),
+            running_script_matches=running_matches,
+            running_script_origin=(
+                "mcp-server-ableton-live"
+                if live.get("bridge_version")
+                else "unknown_or_other_project"
+            ),
+            bridge_protocol=live.get("bridge_protocol", 1),
+            capabilities=live.get("capabilities", []),
+            bridge_update_required=live.get("bridge_protocol", 1) < 2,
         )
     except (OSError, ValueError) as exc:
         report["error"] = str(exc)
@@ -154,7 +174,7 @@ def doctor(user_library=None, json_output=False):
     if json_output:
         print(json.dumps(report, indent=2))
     else:
-        print(f"ableton-live-mcp {__version__} setup check\nScript: {dest}")
+        print(f"mcp-server-ableton-live {__version__} setup check\nScript: {dest}")
         for key in (
             "script_installed",
             "script_matches_package",
@@ -167,14 +187,14 @@ def doctor(user_library=None, json_output=False):
             if report["ok"]
             else "Check the User Library path, install the matching script (review --replace), "
             "restart Live, select AbletonMCP and dismiss modal dialogs. "
-            "An older/different bridge cannot pass the running-version check."
+            "A script from another project or older release cannot pass the running-version check."
         )
     return 0 if report["ok"] else 1
 
 
 def run(argv):
     parser = argparse.ArgumentParser(
-        prog="ableton-live-mcp", description="Run without arguments as an MCP stdio server."
+        prog="mcp-server-ableton-live", description="Run without arguments as an MCP stdio server."
     )
     parser.add_argument("--version", "-V", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)

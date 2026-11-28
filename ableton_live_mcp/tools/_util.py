@@ -1,8 +1,10 @@
 """Shared helpers and JSON-schema types for tool modules."""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field
+
+from ..connection import AbletonCommandError
 
 # FastMCP preserves Pydantic metadata from ``Annotated`` in each tool's input
 # schema.  Keep the conventions here so agents see the same index, unit, and
@@ -10,6 +12,10 @@ from pydantic import Field
 TrackIndex = Annotated[
     int,
     Field(ge=0, description="Zero-based index of a regular track in the Live set."),
+]
+TrackType = Annotated[
+    Literal["track", "return", "master"],
+    Field(description="Target container: 'track' (default), 'return', or 'master'."),
 ]
 ClipIndex = Annotated[
     int,
@@ -62,8 +68,7 @@ DeviceParameter = Annotated[
     str | int,
     Field(
         description=(
-            "Parameter name or zero-based parameter index returned by the matching "
-            "get_*_device_parameters tool."
+            "Parameter name or zero-based parameter index returned by get_device_parameters."
         )
     ),
 ]
@@ -112,13 +117,87 @@ def params(**kw):
     return {k: v for k, v in kw.items() if v is not None}
 
 
+def run_settings_commands(
+    conn,
+    commands: list[tuple[str, dict]],
+    context: dict | None = None,
+) -> dict:
+    """Execute one wire command directly, or multiple via a single batch call."""
+    if not commands:
+        raise ValueError("Provide at least one setting to update")
+    prefix = context or {}
+    if len(commands) == 1:
+        cmd, payload = commands[0]
+        res = conn.send_command(cmd, payload)
+        return {**prefix, **res} if isinstance(res, dict) else {**prefix, "result": res}
+    batched = conn.send_command(
+        "batch",
+        {"commands": [{"type": cmd, "params": payload} for cmd, payload in commands]},
+    )
+    applied: dict = {}
+    for entry in batched.get("results", []):
+        key = entry.get("original_type") or entry.get("type")
+        val = entry.get("result")
+        if key in applied:
+            applied[key] = applied[key] if isinstance(applied[key], list) else [applied[key]]
+            applied[key].append(val)
+        else:
+            applied[key] = val
+    return {**prefix, "applied": applied, "count": len(commands)}
+
+
+def write_midi_clip(conn, track_index, clip_index, length, notes, expected_track_id=None):
+    """Create or resize a Session MIDI clip and replace its notes (1 wire call on 2.0 bridges)."""
+    guard = params(expected_track_id=expected_track_id)
+    supports = getattr(conn, "supports_capability", None)
+    if callable(supports) and supports("write_midi_clip"):
+        return conn.send_command(
+            "write_midi_clip",
+            {
+                "track_index": track_index,
+                "clip_index": clip_index,
+                "length": float(length),
+                "notes": notes,
+                **guard,
+            },
+        )
+    try:
+        conn.send_command(
+            "create_clip",
+            {"track_index": track_index, "clip_index": clip_index, "length": length, **guard},
+        )
+    except AbletonCommandError as e:
+        if "already" not in str(e).lower() and "has a clip" not in str(e).lower():
+            raise
+        existing = conn.send_command(
+            "get_clip_info", {"track_index": track_index, "clip_index": clip_index, **guard}
+        )
+        if existing.get("is_midi_clip") is not True:
+            raise ValueError("The occupied slot is not a confirmed MIDI clip; no clip was changed")
+        conn.send_command(
+            "set_clip_loop",
+            {
+                "track_index": track_index,
+                "clip_index": clip_index,
+                "start": 0.0,
+                "end": float(length),
+                "start_marker": 0.0,
+                "end_marker": float(length),
+                **guard,
+            },
+        )
+    return conn.send_command(
+        "add_notes_to_clip",
+        {"track_index": track_index, "clip_index": clip_index, "notes": notes, **guard},
+    )
+
+
 def keyed_by_name(tracks):
-    """Key tracks by name, disambiguating duplicates as 'name #2', 'name #3', so a
-    diff does not silently collapse same-named tracks to the last one."""
+    """Match saved tracks by literal name and occurrence in track order."""
     seen = {}
     out = {}
     for t in tracks:
         name = t["name"]
         seen[name] = seen.get(name, 0) + 1
-        out[name if seen[name] == 1 else f"{name} #{seen[name]}"] = t
+        out[name, seen[name]] = t
     return out

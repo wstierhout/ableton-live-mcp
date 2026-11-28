@@ -7,7 +7,7 @@ a ``seed`` and use a *local* ``random.Random`` instance (never the global RNG),
 so they are deterministic and unit-testable with no running Live. The thin
 ``@mcp.tool`` wrappers call those pure functions and ship the resulting note data
 to Live over the same ``create_clip`` / ``add_notes_to_clip`` wire commands the
-rest of the generators use, so they carry zero Live-API risk.
+rest of the generators use. Writing a part replaces the target clip's notes.
 
 Notes use the project's standard dict shape, identical to ``generators.py``:
 ``{"pitch": int 0-127, "start_time": float beats, "duration": float beats,
@@ -15,13 +15,12 @@ Notes use the project's standard dict shape, identical to ``generators.py``:
 valid MIDI ranges and start times are kept non-negative.
 """
 
+import math
 import random
 
-from mcp.server.fastmcp import Context
 from mcp.types import ToolAnnotations
 
 from ..app import mcp
-from ..connection import get_ableton_connection
 from .generators import (
     CHORD_QUALITIES,
     DRUM_MAP,
@@ -148,6 +147,8 @@ def _scale_intervals(name):
 
 def scale_pitches(key, scale, low, high):
     """Every MIDI pitch of the given key+scale inside [low, high] inclusive."""
+    if not 0 <= low <= high <= 127:
+        raise ValueError("MIDI pitch range must satisfy 0 <= low <= high <= 127")
     root = _parse_note_name(key)
     intervals = _scale_intervals(scale)
     out = set()
@@ -214,6 +215,8 @@ def euclidean(pulses, steps, rotate=0):
     if steps <= 0:
         raise ValueError("steps must be positive")
     steps = int(steps)
+    if steps > 32000:
+        raise ValueError("Euclidean pattern exceeds the 32000-step limit")
     pulses = max(0, min(int(pulses), steps))
     if pulses == 0:
         pattern = [0] * steps
@@ -322,8 +325,10 @@ def voice_progression(
     Applies smooth voice-leading between chords when ``voice_leading`` is set.
     ``humanize`` adds +/- that much random velocity jitter. Returns note dicts.
     """
-    if beats_per_chord <= 0:
+    if not math.isfinite(beats_per_chord) or not 0 < beats_per_chord <= 1024:
         raise ValueError("beats_per_chord must be positive")
+    if len(chords) * max(8, int(voices)) > 32000:
+        raise ValueError("Voicing exceeds the 32000-note output limit")
     humanize = max(0, humanize)
     rng = random.Random(seed)
     notes = []
@@ -390,7 +395,7 @@ def melody_line(
     contour across each chord; ``density`` (low/medium/high) sets note rate;
     ``swing`` (0.5 straight .. ~0.66) delays off-beats. Returns note dicts.
     """
-    if beats_per_chord <= 0:
+    if not math.isfinite(beats_per_chord) or not 0 < beats_per_chord <= 1024:
         raise ValueError("beats_per_chord must be positive")
     if density not in _DENSITY_STEP:
         raise ValueError(f"Unknown density '{density}'. Known: {sorted(_DENSITY_STEP)}")
@@ -398,6 +403,8 @@ def melody_line(
         raise ValueError(f"Unknown phrase_arc '{phrase_arc}'. Known: {', '.join(_PHRASE_ARCS)}")
     rng = random.Random(seed)
     step = _DENSITY_STEP[density]
+    if len(chords) * max(1, round(beats_per_chord / step)) * 2 > 32000:
+        raise ValueError("Melody exceeds the 32000-note output limit")
     scale_notes = scale_pitches(key, scale, low, high)
     if not scale_notes:
         return []
@@ -480,10 +487,12 @@ def walking_bass(
     ``ghost`` is the per-offbeat probability of a soft ghost note; ``low``/``high``
     bound the register. Returns note dicts.
     """
-    if beats_per_chord <= 0:
+    if not math.isfinite(beats_per_chord) or not 0 < beats_per_chord <= 1024:
         raise ValueError("beats_per_chord must be positive")
     rng = random.Random(seed)
     beats = max(1, int(round(beats_per_chord)))
+    if len(chords) * beats * 2 > 32000:
+        raise ValueError("Bass line exceeds the 32000-note output limit")
     base_scale = scale_pitches(key, scale, low, high)
     notes = []
     prev = None
@@ -565,6 +574,8 @@ def drum_groove(
     humanize = max(0, humanize)
     rng = random.Random(seed)
     plan = GROOVE_STYLES[style]
+    if max(1, int(bars)) * (sum(map(len, plan.values())) + 16) > 32000:
+        raise ValueError("Drum groove exceeds the 32000-note output limit")
     base_vel = {"kick": 104, "snare": 96, "clap": 96, "chat": 52, "ohat": 70, "ride": 60}
     notes = []
     for bar in range(max(1, int(bars))):
@@ -607,7 +618,11 @@ def humanize(notes, timing=0.02, velocity=8, seed=None):
     for n in notes:
         t = float(n["start_time"]) + (rng.uniform(-timing, timing) if timing else 0.0)
         v = int(n["velocity"]) + (rng.randint(-velocity, velocity) if velocity else 0)
-        out.append(_note(n["pitch"], t, n["duration"], v, n.get("mute", False)))
+        changed = _note(n["pitch"], t, n["duration"], v, n.get("mute", False))
+        for field in ("probability", "velocity_deviation", "release_velocity"):
+            if field in n:
+                changed[field] = n[field]
+        out.append(changed)
     return out
 
 
@@ -631,6 +646,8 @@ def progression_for_genre(genre, key="C", scale="minor", bars=4):
     real chord in the key. Loops or truncates to ``bars`` chords. Returns a list
     of chord symbols (e.g. ['Am7', 'Dm7', 'G7', 'Cmaj7']).
     """
+    if max(1, int(bars)) > 4000:
+        raise ValueError("Progression exceeds the 4000-chord limit")
     pattern = _resolve_genre(genre)
     root = _parse_note_name(key)
     intervals = _scale_intervals(scale)
@@ -646,91 +663,7 @@ def progression_for_genre(genre, key="C", scale="minor", bars=4):
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
-def generate_euclidean_drums(
-    ctx: Context,
-    track_index: int,
-    clip_index: int,
-    instrument: str = "kick",
-    pulses: int = 3,
-    steps: int = 8,
-    bars: int = 2,
-    rotate: int = 0,
-    velocity: int = 100,
-    humanize: int = 6,
-    seed: int | None = None,
-) -> str:
-    """Write a Euclidean (Bjorklund) rhythm for one drum voice into a Session clip.
-    REPLACES the clip's notes if the clip exists.
-
-    Distributes `pulses` hits as evenly as possible across `steps` slots spanning
-    one bar (steps=8 -> 8th notes, 16 -> 16th notes), repeated for `bars`.
-    pulses=3, steps=8 is the tresillo. `rotate` shifts the pattern left by that
-    many steps. instrument: a drum-map name (kick/snare/chat/ohat/clap/ride/...) or
-    a raw MIDI number. `humanize` is max +/- velocity jitter.
-    """
-    pattern = euclidean(pulses, steps, rotate)
-    pitch = DRUM_MAP.get(instrument.strip().lower())
-    if pitch is None:
-        if not instrument.strip().isdigit():
-            raise ValueError(
-                f"unknown instrument '{instrument}'. Known: {sorted(DRUM_MAP)} or a MIDI number"
-            )
-        pitch = int(instrument.strip())
-    humanize = max(0, humanize)
-    rng = random.Random(seed)
-    step_beats = 4.0 / steps
-    notes = []
-    for bar in range(max(1, bars)):
-        for i, hit in enumerate(pattern):
-            if hit:
-                v = velocity + (rng.randint(-humanize, humanize) if humanize else 0)
-                notes.append(_note(pitch, bar * 4.0 + i * step_beats, 0.22, v))
-    n = _write_clip(track_index, clip_index, max(1, bars) * 4.0, notes)
-    return f"Wrote {n} euclidean hits E({pulses},{steps}) for '{instrument}' over {bars} bars to track {track_index} slot {clip_index}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
-def generate_voiced_progression(
-    ctx: Context,
-    track_index: int,
-    clip_index: int,
-    progression: str,
-    style: str = "rootless",
-    beats_per_chord: float = 4.0,
-    center_pitch: int = 60,
-    velocity: int = 64,
-    voices: int = 4,
-    humanize: int = 4,
-    seed: int | None = None,
-) -> str:
-    """Write voice-led jazz chord voicings into a Session clip. REPLACES existing notes.
-
-    progression: dash-/comma-separated symbols, e.g. "Am9-Dm7-G13-Cmaj7".
-    style: rootless (3-7-9-13 stack, no root), quartal (stacked 4ths), shell
-    (root-3-7), or block (close-position). Smooth voice-leading is applied between
-    chords. center_pitch biases register (60 = C3 in Live). voices caps notes per
-    chord; humanize is max +/- velocity jitter.
-    """
-    chords = _split_progression(progression)
-    notes = voice_progression(
-        chords,
-        style=style,
-        beats_per_chord=beats_per_chord,
-        center=center_pitch,
-        velocity=velocity,
-        voices=voices,
-        humanize=humanize,
-        seed=seed,
-    )
-    n = _write_clip(track_index, clip_index, len(chords) * beats_per_chord, notes)
-    return (
-        f"Wrote {len(chords)} {style} voicings ({n} notes) to track {track_index} slot {clip_index}"
-    )
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
 def generate_melody(
-    ctx: Context,
     track_index: int,
     clip_index: int,
     progression: str,
@@ -745,16 +678,11 @@ def generate_melody(
     swing: float = 0.5,
     seed: int | None = None,
 ) -> str:
-    """Write a voice-led melody over a chord progression. REPLACES existing notes.
+    """Write a voice-led melody over a chord progression (REPLACES existing notes).
 
-    Notes come from key+scale, biased to chord tones on strong beats, chosen by
-    nearest-pitch voice-leading (small steps), with optional chromatic approach
-    notes. progression: dash-/comma-separated symbols. key: e.g. "C", "F#", "Bb".
-    scale: major/minor/dorian/lydian/mixolydian/blues/bebop/minor_pentatonic/...
-    density: low|medium|high (note rate). phrase_arc: rising|arch|ascend_descend|
-    static (register contour). chromatic: 0-1 approach-note probability. low/high
-    bound the register (MIDI). swing: 0.5 straight .. ~0.66.
-    """
+    Notes come from key+scale, biased to chord tones on strong beats, with optional
+    chromatic approach notes. density: low|medium|high. phrase_arc: rising|arch|
+    ascend_descend|static. swing: 0.5 straight .. ~0.66."""
     chords = _split_progression(progression)
     notes = melody_line(
         chords,
@@ -771,154 +699,3 @@ def generate_melody(
     )
     n = _write_clip(track_index, clip_index, len(chords) * beats_per_chord, notes)
     return f"Wrote {n}-note {density} melody over {len(chords)} chords to track {track_index} slot {clip_index}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
-def generate_walking_bass(
-    ctx: Context,
-    track_index: int,
-    clip_index: int,
-    progression: str,
-    key: str = "C",
-    scale: str = "minor",
-    beats_per_chord: float = 4.0,
-    octave: int = 2,
-    ghost: float = 0.15,
-    velocity: int = 90,
-    seed: int | None = None,
-) -> str:
-    """Write a quarter-note walking bass line under a progression. REPLACES notes.
-
-    Root on beat 1, chord/scale tones through the bar, chromatic approach into the
-    next chord's root on the last beat, with occasional soft ghost notes.
-    progression: dash-/comma-separated symbols. key/scale set the passing-tone
-    pool. octave: 1 = very low (C1), 2 = typical bass (C2). ghost: 0-1 offbeat
-    ghost-note probability.
-    """
-    chords = _split_progression(progression)
-    low = 12 * (octave + 1)
-    notes = walking_bass(
-        chords,
-        key=key,
-        scale=scale,
-        beats_per_chord=beats_per_chord,
-        low=low,
-        high=low + 19,
-        ghost=ghost,
-        velocity=velocity,
-        seed=seed,
-    )
-    n = _write_clip(track_index, clip_index, len(chords) * beats_per_chord, notes)
-    return f"Wrote walking bass ({n} notes) over {len(chords)} chords to track {track_index} slot {clip_index}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
-def generate_groove(
-    ctx: Context,
-    track_index: int,
-    clip_index: int,
-    style: str = "lofi",
-    bars: int = 2,
-    pocket: float = 0.02,
-    swing: float = 0.55,
-    ghost: float = 0.3,
-    humanize: int = 8,
-    seed: int | None = None,
-) -> str:
-    """Write a pocketed drum groove into a Session clip. REPLACES existing notes.
-
-    style: lofi | boom_bap | house | trap | jazz | funk. pocket: beats to lay
-    every hit behind the beat (0.0-0.1). swing: off-beat hat delay (0.5 straight
-    .. ~0.66). ghost: 0-1 probability of soft ghost snares between backbeats.
-    humanize: max +/- velocity deviation. Uses the standard Live drum map.
-    """
-    notes = drum_groove(
-        bars=bars,
-        style=style,
-        pocket=pocket,
-        swing=swing,
-        ghost=ghost,
-        humanize=humanize,
-        seed=seed,
-    )
-    n = _write_clip(track_index, clip_index, max(1, bars) * 4.0, notes)
-    return f"Wrote {n}-note {style} groove ({bars} bars) to track {track_index} slot {clip_index}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
-def generate_genre_progression(
-    ctx: Context,
-    track_index: int,
-    clip_index: int,
-    genre: str,
-    key: str = "C",
-    scale: str = "minor",
-    bars: int = 4,
-    style: str = "rootless",
-    beats_per_chord: float = 4.0,
-    center_pitch: int = 60,
-    velocity: int = 64,
-    voices: int = 4,
-    seed: int | None = None,
-) -> str:
-    """Build a genre-idiomatic chord progression and write it as voiced chords.
-    REPLACES existing notes.
-
-    genre: lofi/boom_bap/hip_hop/trap/house/deep_house/techno/trance/dnb/rnb/
-    neo_soul/jazz/bossa_nova/ambient/synthwave/pop/afrobeats/amapiano/... (fuzzy
-    matched). The genre's scale-degree grammar is transposed into key+scale, then
-    voiced (see generate_voiced_progression for the style options). bars = number
-    of chords (the grammar loops). Returns the chord symbols it used.
-    """
-    chords = progression_for_genre(genre, key=key, scale=scale, bars=bars)
-    notes = voice_progression(
-        chords,
-        style=style,
-        beats_per_chord=beats_per_chord,
-        center=center_pitch,
-        velocity=velocity,
-        voices=voices,
-        seed=seed,
-    )
-    _write_clip(track_index, clip_index, len(chords) * beats_per_chord, notes)
-    return f"Wrote {genre} progression [{' '.join(chords)}] ({len(notes)} notes) to track {track_index} slot {clip_index}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
-def humanize_clip(
-    ctx: Context,
-    track_index: int,
-    clip_index: int,
-    timing: float = 0.02,
-    velocity: int = 8,
-    seed: int | None = None,
-) -> str:
-    """Read a MIDI clip, apply timing + velocity humanization, and write it back.
-    REPLACES the clip's notes with the jittered version.
-
-    timing: max +/- start-time deviation in beats. velocity: max +/- velocity
-    deviation. Pitches are preserved; times stay non-negative. seed makes it
-    reproducible.
-    """
-    conn = get_ableton_connection()
-    raw = conn.send_command(
-        "get_clip_notes", {"track_index": track_index, "clip_index": clip_index}
-    )
-    src = [
-        {
-            "pitch": n["pitch"],
-            "start_time": n["start_time"],
-            "duration": n["duration"],
-            "velocity": n["velocity"],
-            "mute": n.get("mute", False),
-        }
-        for n in raw.get("notes", [])
-    ]
-    if not src:
-        return f"No notes to humanize in track {track_index} slot {clip_index}"
-    jittered = humanize(src, timing=timing, velocity=velocity, seed=seed)
-    conn.send_command(
-        "add_notes_to_clip",
-        {"track_index": track_index, "clip_index": clip_index, "notes": jittered},
-    )
-    return f"Humanized {len(jittered)} notes (timing +/-{timing}, velocity +/-{velocity}) in track {track_index} slot {clip_index}"

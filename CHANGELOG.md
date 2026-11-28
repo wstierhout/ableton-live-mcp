@@ -1,5 +1,134 @@
 # Changelog
 
+## 2.0.0
+
+Live validation targets macOS with Ableton Live 12.4.16; Windows and Live 11
+compatibility code is retained but remains unverified.
+
+### Upgrading from 1.x
+
+- **Consolidated 2.0 tool surface (166 → 73 tools):** legacy single-property and
+  target-split tools were collapsed into cohesive, typed tools (cutting schema token
+  overhead ~30% and reducing round-trips via multi-field patches), while keeping all
+  Remote Script wire commands intact for `batch_commands`:
+  - `session`: `transport(action=...)`, `set_session_settings(...)`, `manage_scene`,
+    `delete_scene`, `history(action='undo'|'redo')`, plus `include_locators` /
+    `include_scale` / `include_grooves` on `get_session_info`.
+  - `tracks`: `get_track_info` (track/return/master + optional routing/meters/group),
+    `create_track(kind=...)`, `set_track_settings(...)` multi-field patch, unified
+    `delete_track` and `delete_device`.
+  - `devices`: unified `track_type` + `chain_index`/`chain_device_index` on
+    `get_device_parameters` and `set_device_parameter`, unified `set_device_enabled`
+    and `load_browser_item`, `get_rack_info`, and `describe_device(device_name=None)`.
+  - `clips`: `create_clip` (MIDI or `audio_path`), `edit_notes(replace=...)`,
+    `set_clip_settings(...)`, `clip_playback`, and `clip_operation` (incl. quantize &
+    `duplicate_to`).
+  - `browser` / `analysis` / `offline` / `generators`: `browse_library`,
+    `preview_browser`, `detect_key(scope=...)`, `inspect_als(view=...)`,
+    `inspect_adg(view=...)`, `generate_drums`, `generate_chords`, `generate_bass`,
+    `transform_clip(op='humanize'|...)`, and `generate_process`.
+- **Upgrade server and Remote Script together:** run `uvx mcp-server-ableton-live@2.0.0 install`
+  (review existing scripts before `--replace`), restart Ableton Live, and confirm
+  `uvx mcp-server-ableton-live@2.0.0 doctor --json` reports `"ok": true` and bridge
+  protocol 2. Protocol-2 writes fail closed on older bridges while offline and
+  read-only tools remain available.
+- **Direct Python callers & structured results:** MCP tool replies keep text output
+  and consistently expose JSON under `structuredContent.data` (or
+  `structuredContent.error` with `isError=true`). Direct Python callers of JSON tools
+  (e.g. `get_session_info`) now receive `dict` instead of JSON strings.
+- **Automation & Undo semantics:** `write_automation` points without `duration` now
+  hold until the next point or clip end instead of writing zero-length spikes.
+  Beat-zero writes are standalone only and gated to verified Live 12.4.16.
+  `batch_commands` discloses Live's native multi-step Undo; `require_single_undo=true`
+  allows only one supported `set_track_name`, unautomated `set_track_pan`, or native
+  Utility (`StereoGain`) `Gain`/`Output` edit with inactive automation.
+- **Rolling back:** stop the MCP server, reinstall the previous package and its
+  Remote Script, and restart Live.
+
+### Highlights & community contributions
+
+- **Clip automation** (adapting [#4](https://github.com/wstierhout/ableton-live-mcp/pull/4)
+  and [#5](https://github.com/wstierhout/ableton-live-mcp/pull/5)): `write_automation`
+  now writes positive hold durations, supports optional explicit durations and
+  bounded linear ramps (up to 4,096 steps), and validates complete payloads before
+  clearing envelopes (reporting `may_have_applied: false` on preflight rejection).
+  Added `read_automation` for bounded sample readback. On verified Live 12.4.16,
+  beat-zero writes use a negative left boundary in one Live callback without mutating
+  the manual parameter value.
+- **Closed-loop audio analysis ("AI Ears")**: `analyze_audio_file` now computes
+  ITU-R BS.1770-4 integrated/short-term/momentary LUFS, 4x oversampled true peak
+  (dBTP), 7-band spectral balance (sub/bass/low_mid/mid/upper_mid/highs/air +
+  centroid & tilt), and stereo phase correlation / mid-side width / L-R balance
+  via the native C extension (with pure-Python fallback), with `start_seconds` section
+  slicing. Added `compare_audio_files` for section-aligned loudness-matched A/B and
+  reference-track comparisons, and `visualize_audio_file` returning inline
+  log-frequency spectrogram + waveform PNGs via MCP `ImageContent`.
+- **Live 12.3/12.4 device & rack assembly + plugin control**: added `insert_device`
+  (native devices on tracks, returns, Master, or inside rack chains without browser
+  search), `move_device`, `insert_rack_chain` (with Drum Rack `in_note`/`out_note`/
+  `choke_group`), and `get_plugin_info` / `set_plugin_state` (VST/AU preset
+  switching and editor window toggle).
+- **Compact `bar|beat` MIDI notation**: added `write_clip_notation` and
+  `read_clip_notation` (1-indexed `bar|beat` syntax with chords, bar ranges,
+  sub-beat fractions, dotted/triplet note lengths, drum names, velocity, and
+  probability) for 3–5× smaller MIDI payloads and round-trip clip editing;
+  `batch_commands` also auto-compiles `write_clip_notation` steps.
+- **Parameter conversion & lookup hints** (combining [#6](https://github.com/wstierhout/ableton-live-mcp/pull/6)
+  and [#7](https://github.com/wstierhout/ableton-live-mcp/pull/7)): native numeric
+  strings, `-inf dB` display endpoints, quantized label matching with warnings,
+  close-match `"Did you mean: ..."` suggestions on unknown parameter names, and
+  shared conversion/readback across top-level, Return, Master, and rack-chain
+  setters. Pre-mutation parameter/device lookup failures report `may_have_applied: false`.
+- **Arrangement automation deferred**: [#8](https://github.com/wstierhout/ableton-live-mcp/pull/8)
+  remains deferred for separate review of clip-rebuild safety and envelope
+  preservation.
+- **Exact recording capture, timeout-proof long-polling & recovery**:
+  `record_section` extracts exact PCM sample frames using Live's warp markers while
+  preserving `raw_file_path` (no `clip.crop()` Undo pollution), auto-pauses and
+  restores wrapping Arrangement loops by default (`disable_loop=true`), switches
+  long captures (> `wait_seconds`, default 45 s) to a managed background `job_id`
+  poll/cancel flow so multi-minute captures never hit 60–120 s client timeouts,
+  disarms owned tracks on completion, cancellation, or server shutdown, retains
+  completed/partial takes on stop-window or timeout failures, and preserves
+  intervening user seeks.
+
+### Reliability, safety & performance
+
+- **Bridge protocol 2 & receipts**: fails closed before writes on older bridges
+  without blocking offline/read-only tools. Tracks the latest 256 mutation
+  receipts (surviving read polling), detects running bridge source hashes in
+  `doctor`, closes poisoned connections on non-JSON/HTTP framing prefixes, rejects
+  malformed/non-finite bridge replies, and enforces monotonic socket deadlines.
+- **Bounded workers & cancellation**: serialized edit workflows keep MCP reads
+  responsive, started edits finish cleanly through cancellation, shutdown drains
+  workers and startup warm-up before disconnecting, and decoder subprocesses run
+  with isolated imports (`-I`) without loading the MCP stack.
+- **Batch & Undo truthfulness**: normalizes public tool names and wire arguments
+  (`uri`/`item_uri`, clip-region args), preflights full payloads before editing,
+  exposes partial-result failures, and makes Live's native multi-step Undo
+  explicit (`require_single_undo=true` guards single verified actions and reports
+  `undo_step_expected`).
+- **Motif & generator safety**: preserves extended note expression (`probability`,
+  `velocity_deviation`, `release_velocity`), active phrases, and rests; chooses
+  inversion axes by musical time; refuses shifted in-place rebasing, out-of-phrase
+  notes, occupied audio clip overwrites, and non-integer transpose amounts before
+  editing; enforces 32,000-note pre-allocation budgets.
+- **Native audio, fast bridge dispatch & compact reads**: optional C extension
+  for WAV PCM, BS.1770-4 loudness, FFT spectrum, and stereo metrics with
+  compiler-free pure-Python fallback wheel; `Live.Base.Timer` main-thread
+  dispatch (falling back to non-zero `schedule_message(1, ...)`), `TCP_NODELAY`,
+  per-root TTL browser search cache with `refresh=true`, single-call
+  `write_midi_clip` & batched recipes, optional `query` filter on
+  `get_*_device_parameters`, and populated-only `get_track_info` clip slots by
+  default (`include_empty_slots=true` for all); fair multi-tick browser and
+  Session-note scans with partial-coverage reporting; stat-validated,
+  size-bounded `.als` parse cache; summary tools skip note-dictionary
+  materialization; `delete_track` adds `expected_track_id` and refuses deleting
+  the last regular track before mutation.
+- **Packaging & release integrity**: pinned build/CI workflows with platform
+  wheels + universal fallback wheel, `importlib`-mode test suite, and package
+  version advertisement during MCP initialize.
+
 ## 1.8.1 — 2026-09-16
 
 - Live 11: the Remote Script no longer logs `Server accept error: timed out` every

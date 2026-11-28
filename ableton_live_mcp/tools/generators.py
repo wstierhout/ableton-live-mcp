@@ -1,20 +1,21 @@
 """Server-side musical generators: patterns computed here, written via wire commands.
 
 These tools do music-theory work locally and send plain note data to Live, so
-they carry zero Live-API risk and always compose with the primitive tools.
+they use the same primitive tools and replace notes in the target clips.
 """
 
 import json
+import math
 import random
 from typing import Annotated, Literal
 
-from mcp.server.fastmcp import Context
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from ..app import mcp
-from ..connection import AbletonCommandError, get_ableton_connection
-from ._util import ClipIndex, TrackIndex
+from ..connection import get_ableton_connection
+from ._notation import DRUM_MAP, NOTE_NAMES
+from ._util import ClipIndex, TrackIndex, params, write_midi_clip
 
 ChordProgression = Annotated[
     str,
@@ -46,26 +47,6 @@ ChordRhythm = Annotated[
 
 # ── music theory tables ──────────────────────────────────────────────
 
-NOTE_NAMES = {
-    "C": 0,
-    "C#": 1,
-    "DB": 1,
-    "D": 2,
-    "D#": 3,
-    "EB": 3,
-    "E": 4,
-    "F": 5,
-    "F#": 6,
-    "GB": 6,
-    "G": 7,
-    "G#": 8,
-    "AB": 8,
-    "A": 9,
-    "A#": 10,
-    "BB": 10,
-    "B": 11,
-}
-
 CHORD_QUALITIES = {  # intervals from root
     "": [0, 4, 7],
     "m": [0, 3, 7],
@@ -93,24 +74,6 @@ CHORD_QUALITIES = {  # intervals from root
     "7b9": [0, 4, 7, 10, 13],
     "add9": [0, 4, 7, 14],
     "madd9": [0, 3, 7, 14],
-}
-
-# General MIDI-ish Live drum-rack map
-DRUM_MAP = {
-    "kick": 36,
-    "rim": 37,
-    "snare": 38,
-    "clap": 39,
-    "chat": 42,
-    "phat": 44,
-    "ohat": 46,
-    "ltom": 41,
-    "mtom": 45,
-    "htom": 48,
-    "crash": 49,
-    "ride": 51,
-    "perc": 47,
-    "shaker": 70,
 }
 
 # style -> {instrument: [(step16, velocity), ...]} per bar (16 steps)
@@ -231,114 +194,268 @@ def _note(pitch, start, dur, vel, mute=False):
     }
 
 
-def _write_clip(track_index, clip_index, length, notes):
-    """Create the clip if the slot is empty (resize it if not), then REPLACE its
-    notes. 2-3 wire calls."""
-    conn = get_ableton_connection()
-    try:
-        conn.send_command(
-            "create_clip", {"track_index": track_index, "clip_index": clip_index, "length": length}
-        )
-    except AbletonCommandError as e:
-        # Only Live's own "slot occupied" refusal reaches here; transport
-        # errors propagate instead of being mistaken for it.
-        if "already" not in str(e).lower() and "has a clip" not in str(e).lower():
-            raise
-        # The slot already had a clip: resize its loop so a longer/shorter
-        # pattern does not play against the stale loop length.
-        conn.send_command(
-            "set_clip_loop",
-            {
-                "track_index": track_index,
-                "clip_index": clip_index,
-                "start": 0.0,
-                "end": float(length),
-                "start_marker": 0.0,
-                "end_marker": float(length),
-            },
-        )
-    conn.send_command(
-        "add_notes_to_clip", {"track_index": track_index, "clip_index": clip_index, "notes": notes}
+def _write_clip(track_index, clip_index, length, notes, expected_track_id=None):
+    """Create the clip if the slot is empty (resize it if not), then REPLACE its notes."""
+    if not math.isfinite(length) or length <= 0 or len(notes) > 32000:
+        raise ValueError("Use a finite positive clip length and at most 32000 notes")
+    for note in notes:
+        if (
+            not 0 <= note["pitch"] <= 127
+            or not 0 <= note["velocity"] <= 127
+            or not math.isfinite(note["start_time"])
+            or note["start_time"] < 0
+            or not math.isfinite(note["duration"])
+            or note["duration"] <= 0
+        ):
+            raise ValueError("Generated notes contain invalid pitches, velocity or timing")
+    payload = json.dumps(notes, allow_nan=False).encode("utf-8")
+    if len(payload) > 8 * 1024 * 1024:
+        raise ValueError("Generated notes exceed the 8 MiB output limit")
+    written = write_midi_clip(
+        get_ableton_connection(),
+        track_index,
+        clip_index,
+        length,
+        notes,
+        expected_track_id=expected_track_id,
     )
-    return len(notes)
+    if written.get("note_count_confirmed"):
+        count = written["note_count"]
+        return count if count == len(notes) else f"{count} stored from {len(notes)} submitted"
+    return f"{len(notes)} submitted, stored count unconfirmed"
 
 
 # ── tools ────────────────────────────────────────────────────────────
 
 
+def _validated_progression(progression: str, beats_per_chord: float) -> list[str]:
+    if (
+        len(progression) > 32000
+        or not math.isfinite(beats_per_chord)
+        or not 0 < beats_per_chord <= 1024
+    ):
+        raise ValueError("Progression too large or beats_per_chord outside (0, 1024]")
+    symbols = _split_progression(progression)
+    if len(symbols) * max(2, math.ceil(beats_per_chord)) * 8 > 32000:
+        raise ValueError("Progression exceeds the 32000-note output budget")
+    return symbols
+
+
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
-def generate_drum_pattern(
-    ctx: Context,
-    track_index: int,
-    clip_index: int,
+def generate_drums(
+    track_index: TrackIndex,
+    clip_index: ClipIndex,
+    mode: Literal["pattern", "groove", "euclidean", "grid"] = "pattern",
     style: str = "lofi",
     bars: int = 2,
-    swing: float = 0.06,
-    humanize: int = 6,
+    pocket: float = 0.02,
+    swing: float | None = None,
+    ghost: float = 0.3,
+    humanize: int | None = None,
+    instrument: str = "kick",
+    pulses: int = 3,
+    steps: int = 8,
+    rotate: int = 0,
+    velocity: int = 100,
+    grid: str | None = None,
     seed: int | None = None,
 ) -> str:
-    """Write a genre drum pattern into a Session clip on a Drum Rack track.
-    REPLACES the clip's notes if the clip exists.
+    """Generate a drum MIDI clip (REPLACES existing notes).
 
-    style: lofi | boom_bap | house | techno | trap | dnb | ambient.
-    swing: beats to delay 8th-note offbeats (0.0-0.1; 0.06 ≈ MPC-ish).
-    humanize: max random velocity deviation (0 = machine-perfect).
-    Uses the standard Live drum map (36 kick, 38 snare, 42/46 hats...).
-    """
+    - mode='pattern' (default): genre beat (lofi/boom_bap/house/techno/trap/dnb/ambient);
+      `swing` default 0.06 beats, `humanize` default 6.
+    - mode='groove': pocketed groove with ghost snares (lofi/boom_bap/house/trap/jazz/funk);
+      `pocket`, `swing` default 0.55, `ghost`, `humanize` default 8.
+    - mode='euclidean': Bjorklund rhythm E(`pulses`,`steps`) for one `instrument` (name or MIDI #).
+    - mode='grid': ASCII 16th-note grid (`grid`: 'kick: X..x....\\nsnare: ....x...'; X/x/o/./-)."""
+    from . import generators_advanced as ga
+
+    if mode == "grid":
+        if not grid:
+            raise ValueError("mode='grid' requires `grid`")
+        grid_swing = 0.0 if swing is None else swing
+        if len(grid) > 1_048_576 or not math.isfinite(grid_swing):
+            raise ValueError("Use at most 1,048,576 grid characters and finite swing")
+        vel_map = {"X": 105, "x": 85, "o": 55}
+        notes = []
+        max_steps = 0
+        for line in grid.strip().splitlines():
+            if not line.strip():
+                continue
+            if ":" not in line:
+                raise ValueError("Each grid row must be 'instrument: pattern'")
+            name, pattern = line.split(":", 1)
+            name = name.strip().lower()
+            pattern = "".join(pattern.split())
+            if set(pattern) - set("Xxo.-"):
+                raise ValueError("Grid patterns support only X, x, o, . and -")
+            if len(notes) + sum(pattern.count(ch) for ch in vel_map) > 32000:
+                raise ValueError("Grid exceeds the 32000-note limit")
+            pitch = DRUM_MAP.get(name)
+            if pitch is None:
+                if not name.isdigit():
+                    raise ValueError(
+                        f"Unknown instrument '{name}'. Known: {sorted(DRUM_MAP)} or a MIDI number"
+                    )
+                pitch = int(name)
+                if pitch > 127:
+                    raise ValueError(f"MIDI number {pitch} out of range 0-127 in grid row '{name}'")
+            max_steps = max(max_steps, len(pattern))
+            for step, ch in enumerate(pattern):
+                if ch in vel_map:
+                    t = step * 0.25 + (grid_swing if grid_swing and (step % 4) == 2 else 0.0)
+                    notes.append(_note(pitch, t, 0.22, vel_map[ch]))
+        if not notes:
+            raise ValueError("Grid contained no hits")
+        n = _write_clip(track_index, clip_index, max(4.0, max_steps * 0.25), notes)
+        return f"Wrote {n} hits over {max_steps} steps to track {track_index} slot {clip_index}"
+
+    if mode == "groove":
+        notes = ga.drum_groove(
+            bars=bars,
+            style=style,
+            pocket=pocket,
+            swing=0.55 if swing is None else swing,
+            ghost=ghost,
+            humanize=8 if humanize is None else humanize,
+            seed=seed,
+        )
+        n = _write_clip(track_index, clip_index, max(1, bars) * 4.0, notes)
+        return (
+            f"Wrote {n}-note {style} groove ({bars} bars) to track {track_index} slot {clip_index}"
+        )
+
+    if mode == "euclidean":
+        if max(1, bars) * steps > 32000:
+            raise ValueError("Euclidean generation exceeds the 32000-step work limit")
+        pattern = ga.euclidean(pulses, steps, rotate)
+        pitch = DRUM_MAP.get(instrument.strip().lower())
+        if pitch is None:
+            if not instrument.strip().isdigit():
+                raise ValueError(
+                    f"unknown instrument '{instrument}'. Known: {sorted(DRUM_MAP)} or a MIDI number"
+                )
+            pitch = int(instrument.strip())
+        hum = max(0, 6 if humanize is None else humanize)
+        rng = random.Random(seed)
+        step_beats = 4.0 / steps
+        notes = []
+        for bar in range(max(1, bars)):
+            for i, hit in enumerate(pattern):
+                if hit:
+                    v = velocity + (rng.randint(-hum, hum) if hum else 0)
+                    notes.append(_note(pitch, bar * 4.0 + i * step_beats, 0.22, v))
+        n = _write_clip(track_index, clip_index, max(1, bars) * 4.0, notes)
+        return (
+            f"Wrote {n} euclidean hits E({pulses},{steps}) for '{instrument}' "
+            f"over {bars} bars to track {track_index} slot {clip_index}"
+        )
+
+    # mode == "pattern"
     if style not in DRUM_STYLES:
         raise ValueError(f"Unknown style '{style}'. Known: {sorted(DRUM_STYLES)}")
     bars = max(1, int(bars))
-    humanize = max(0, int(humanize))
+    if bars * sum(len(hits) for hits in DRUM_STYLES[style].values()) > 32000:
+        raise ValueError("Drum pattern exceeds the 32000-note output limit")
+    pat_swing = 0.06 if swing is None else swing
+    hum = max(0, int(6 if humanize is None else humanize))
     rng = random.Random(seed)
     notes = []
     for bar in range(bars):
         for inst, hits in DRUM_STYLES[style].items():
             for step, vel in hits:
-                t = bar * 4 + step * 0.25
-                if swing and (step % 4) == 2:
-                    t += swing
-                v = vel + (rng.randint(-humanize, humanize) if humanize else 0)
+                t = bar * 4 + step * 0.25 + (pat_swing if pat_swing and (step % 4) == 2 else 0.0)
+                v = vel + (rng.randint(-hum, hum) if hum else 0)
                 notes.append(_note(DRUM_MAP[inst], t, 0.22, v))
     n = _write_clip(track_index, clip_index, bars * 4, notes)
     return f"Wrote {n} notes ({style}, {bars} bars) to track {track_index} slot {clip_index}"
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=False))
-def generate_chord_progression(
-    ctx: Context,
+def generate_chords(
     track_index: TrackIndex,
     clip_index: ClipIndex,
-    progression: ChordProgression,
+    mode: Literal["voiced", "basic", "genre"] = "voiced",
+    progression: ChordProgression | None = None,
+    genre: str | None = None,
+    key: str = "C",
+    scale: str = "minor",
+    bars: int = 4,
+    style: Literal["rootless", "quartal", "shell", "block"] = "rootless",
     beats_per_chord: BeatsPerChord = 4.0,
     center_pitch: MidiCenterPitch = 60,
-    velocity: MidiVelocity = 62,
+    velocity: MidiVelocity | None = None,
     strum: StrumAmount = 0.02,
     rhythm: ChordRhythm = "held",
+    voices: int = 4,
+    humanize: int = 4,
+    seed: int | None = None,
 ) -> str:
-    """Generate voiced chords and write them into one Session-view MIDI clip.
+    """Generate chord progressions into a Session MIDI clip (REPLACES existing notes).
 
-    DESTRUCTIVE: creates a clip when the slot is empty; otherwise resizes its loop
-    and replaces every existing note. The track must accept MIDI. Progressions
-    accept dash/comma/space-separated symbols such as `Am9-Fmaj7-Cmaj9-G13`;
-    supported qualities include maj7, m7, m9, 9, 13, 7#9, sus4, dim, and add9.
-    Use add_notes_to_clip for exact notes or edit_notes to preserve existing ones.
-    """
-    symbols = _split_progression(progression)
+    - mode='voiced' (default): voice-led jazz/modern voicings (`progression`, `style`:
+      rootless/quartal/shell/block, `voices`, `humanize`).
+    - mode='basic': compact chords with `rhythm` (held/stabs/quarters) and `strum` (`progression`).
+    - mode='genre': auto-builds a genre progression (`genre`, `key`, `scale`, `bars`) then voices it."""
+    from . import generators_advanced as ga
+
+    if mode == "genre":
+        if not genre:
+            raise ValueError("mode='genre' requires `genre`")
+        chords = ga.progression_for_genre(genre, key=key, scale=scale, bars=bars)
+        notes = ga.voice_progression(
+            chords,
+            style=style,
+            beats_per_chord=beats_per_chord,
+            center=center_pitch,
+            velocity=64 if velocity is None else velocity,
+            voices=voices,
+            seed=seed,
+        )
+        count = _write_clip(track_index, clip_index, len(chords) * beats_per_chord, notes)
+        return (
+            f"Wrote {genre} progression [{' '.join(chords)}] ({count} notes) "
+            f"to track {track_index} slot {clip_index}"
+        )
+
+    if not progression:
+        raise ValueError(f"mode='{mode}' requires `progression` (e.g. 'Dm7-G7-Cmaj7')")
+    if mode == "voiced":
+        chords = _split_progression(progression)
+        notes = ga.voice_progression(
+            chords,
+            style=style,
+            beats_per_chord=beats_per_chord,
+            center=center_pitch,
+            velocity=64 if velocity is None else velocity,
+            voices=voices,
+            humanize=humanize,
+            seed=seed,
+        )
+        n = _write_clip(track_index, clip_index, len(chords) * beats_per_chord, notes)
+        return (
+            f"Wrote {len(chords)} {style} voicings ({n} notes) "
+            f"to track {track_index} slot {clip_index}"
+        )
+
+    # mode == "basic"
+    vel_base = 62 if velocity is None else velocity
+    symbols = _validated_progression(progression, beats_per_chord)
     notes = []
     for i, sym in enumerate(symbols):
         root_pc, intervals = _parse_chord(sym)
         pitches = _voice(root_pc, intervals, center_pitch)
         t0 = i * beats_per_chord
         if rhythm == "held":
-            hits = [(t0, beats_per_chord * 0.95, velocity)]
+            hits = [(t0, beats_per_chord * 0.95, vel_base)]
         elif rhythm == "stabs":
             hits = [
-                (t0, beats_per_chord * 0.55, velocity),
-                (t0 + beats_per_chord * 0.625, beats_per_chord * 0.2, velocity - 14),
+                (t0, beats_per_chord * 0.55, vel_base),
+                (t0 + beats_per_chord * 0.625, beats_per_chord * 0.2, vel_base - 14),
             ]
         elif rhythm == "quarters":
             hits = [
-                (t0 + q, 0.9, velocity - (q % 2) * 12)
+                (t0 + q, 0.9, vel_base - (q % 2) * 12)
                 for q in range(max(1, round(beats_per_chord)))
             ]
         else:
@@ -351,26 +468,50 @@ def generate_chord_progression(
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
-def generate_bassline(
-    ctx: Context,
-    track_index: int,
-    clip_index: int,
-    progression: str,
-    style: str = "roots",
+def generate_bass(
+    track_index: TrackIndex,
+    clip_index: ClipIndex,
+    progression: ChordProgression,
+    mode: Literal["pattern", "walking"] = "pattern",
+    style: Literal["roots", "root_fifth", "walking", "eighth_pump"] = "roots",
+    key: str = "C",
+    scale: str = "minor",
     octave: int = 2,
     beats_per_chord: float = 4.0,
-    velocity: int = 88,
+    ghost: float = 0.15,
+    velocity: int | None = None,
+    seed: int | None = None,
 ) -> str:
-    """Write a bassline following a chord progression. REPLACES existing notes.
+    """Generate a bassline following `progression` into a Session clip (REPLACES notes).
 
-    progression: same syntax as generate_chord_progression.
-    style: "roots" (long root notes), "root_fifth" (root + fifth bounce),
-    "walking" (root, approach tones), "eighth_pump" (driving 8ths on the root).
-    octave: 1 = very low (C1=24), 2 = typical bass (C2=36).
-    """
+    - mode='pattern' (default): `style` = roots | root_fifth | walking | eighth_pump.
+    - mode='walking': quarter-note scale/chord walking bass with approach & ghost notes."""
+    from . import generators_advanced as ga
+
     if not 0 <= octave <= 8:
         raise ValueError(f"octave must be 0-8 (2 = typical bass), got {octave}")
-    symbols = _split_progression(progression)
+    if mode == "walking":
+        chords = _split_progression(progression)
+        low = 12 * (octave + 1)
+        notes = ga.walking_bass(
+            chords,
+            key=key,
+            scale=scale,
+            beats_per_chord=beats_per_chord,
+            low=low,
+            high=low + 19,
+            ghost=ghost,
+            velocity=90 if velocity is None else velocity,
+            seed=seed,
+        )
+        n = _write_clip(track_index, clip_index, len(chords) * beats_per_chord, notes)
+        return (
+            f"Wrote walking bass ({n} notes) over {len(chords)} chords "
+            f"to track {track_index} slot {clip_index}"
+        )
+
+    vel = 88 if velocity is None else velocity
+    symbols = _validated_progression(progression, beats_per_chord)
     base = 12 * (octave + 1)
     notes = []
     for i, sym in enumerate(symbols):
@@ -381,24 +522,24 @@ def generate_bassline(
         nxt_pc, _ = _parse_chord(symbols[(i + 1) % len(symbols)])
         nxt = base + nxt_pc
         if style == "roots":
-            notes.append(_note(root, t0, beats_per_chord * 0.9, velocity))
+            notes.append(_note(root, t0, beats_per_chord * 0.9, vel))
         elif style == "root_fifth":
             notes += [
-                _note(root, t0, 1.4, velocity),
-                _note(fifth, t0 + 2.0, 0.9, velocity - 10),
-                _note(root, t0 + 3.0, 0.9, velocity - 6),
+                _note(root, t0, 1.4, vel),
+                _note(fifth, t0 + 2.0, 0.9, vel - 10),
+                _note(root, t0 + 3.0, 0.9, vel - 6),
             ]
         elif style == "walking":
             approach = nxt + (1 if root < nxt else -1)
             notes += [
-                _note(root, t0, 1.4, velocity),
-                _note(root, t0 + 2.5, 0.45, velocity - 14),
-                _note(fifth, t0 + 3.0, 0.45, velocity - 10),
-                _note(approach, t0 + 3.5, 0.45, velocity - 8),
+                _note(root, t0, 1.4, vel),
+                _note(root, t0 + 2.5, 0.45, vel - 14),
+                _note(fifth, t0 + 3.0, 0.45, vel - 10),
+                _note(approach, t0 + 3.5, 0.45, vel - 8),
             ]
         elif style == "eighth_pump":
             notes += [
-                _note(root, t0 + e * 0.5, 0.42, velocity - (e % 2) * 12)
+                _note(root, t0 + e * 0.5, 0.42, vel - (e % 2) * 12)
                 for e in range(int(beats_per_chord * 2))
             ]
         else:
@@ -407,71 +548,28 @@ def generate_bassline(
     return f"Wrote {style} bassline ({n} notes) to track {track_index} slot {clip_index}"
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
-def write_drum_grid(
-    ctx: Context,
-    track_index: int,
-    clip_index: int,
-    grid: str,
-    swing: float = 0.0,
-) -> str:
-    """Write drums from an ASCII grid (16th-note steps). REPLACES existing notes.
-
-    grid: one line per instrument: "name: pattern" where pattern chars are
-    'X' (accent, vel 105), 'x' (normal, 85), 'o' (soft, 55), '.' or '-' (rest).
-    Line length = number of 16th steps (16 = one 4/4 bar; 32 = two bars...).
-    Instruments: kick snare rim clap chat phat ohat ltom mtom htom crash ride perc shaker,
-    or a raw MIDI number ("36: x...").
-
-    Example (one bar of lofi):
-      kick:  X..x......X.....
-      snare: ....x.......x...
-      chat:  x.o.x.o.x.o.x.o.
-    """
-    VEL = {"X": 105, "x": 85, "o": 55}
-    notes = []
-    max_steps = 0
-    for line in grid.strip().splitlines():
-        if ":" not in line:
-            continue
-        name, pattern = line.split(":", 1)
-        name = name.strip().lower()
-        pattern = pattern.strip().replace(" ", "")
-        pitch = DRUM_MAP.get(name)
-        if pitch is None:
-            if not name.isdigit():
-                raise ValueError(
-                    f"Unknown instrument '{name}'. Known: {sorted(DRUM_MAP)} or a MIDI number"
-                )
-            pitch = int(name)
-            if pitch > 127:
-                raise ValueError(f"MIDI number {pitch} out of range 0-127 in grid row '{name}'")
-        max_steps = max(max_steps, len(pattern))
-        for step, ch in enumerate(pattern):
-            if ch in VEL:
-                t = step * 0.25
-                if swing and (step % 4) == 2:
-                    t += swing
-                notes.append(_note(pitch, t, 0.22, VEL[ch]))
-    if not notes:
-        raise ValueError("Grid contained no hits")
-    length = max(4.0, (max_steps * 0.25))
-    n = _write_clip(track_index, clip_index, length, notes)
-    return f"Wrote {n} hits over {max_steps} steps to track {track_index} slot {clip_index}"
-
-
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def setup_session(ctx: Context, tempo: float, tracks: list[dict]) -> str:
+def setup_session(tempo: float, tracks: list[dict]) -> dict:
     """Bootstrap a session in one call: set tempo and create named MIDI tracks,
     optionally loading an instrument found by name for each.
 
     tracks: [{"name": "Drums", "instrument": "drum kit"}, {"name": "Bass",
     "instrument": "upright bass"}, ...]. "instrument" is a search_browser query
-    (best match is loaded); omit it to create an empty track.
+    (the first returned match is loaded); omit it to create an empty track.
     Returns a per-track report with the loaded item names.
     """
+    if not math.isfinite(tempo) or not 20 <= tempo <= 999:
+        raise ValueError("tempo must be finite and in 20..999 BPM")
+    if len(tracks) > 127:
+        raise ValueError("setup_session supports at most 127 new tracks")
+    for spec in tracks:
+        if not isinstance(spec, dict) or ("name" in spec and not isinstance(spec["name"], str)):
+            raise ValueError("Each track must be an object with an optional string name")
+        if spec.get("instrument") is not None and not isinstance(spec["instrument"], str):
+            raise ValueError("instrument must be a browser search string")
     conn = get_ableton_connection()
-    # one round-trip / one undo step for tempo + creation; a second for renames
+    # One round-trip for tempo + creation; a second for renames. Native Undo
+    # may split these edits across multiple history entries.
     created = conn.send_command(
         "batch",
         {
@@ -479,21 +577,26 @@ def setup_session(ctx: Context, tempo: float, tracks: list[dict]) -> str:
             + [{"type": "create_midi_track", "params": {"index": -1}} for _ in tracks]
         },
     )
-    indices = [r["result"]["index"] for r in created["results"][1:]]
-    conn.send_command(
-        "batch",
-        {
-            "commands": [
-                {
-                    "type": "set_track_name",
-                    "params": {"track_index": idx, "name": spec.get("name", f"Track {idx}")},
-                }
-                for idx, spec in zip(indices, tracks)
-            ]
-        },
-    )
+    created_tracks = [(r["result"]["index"], r["result"].get("id")) for r in created["results"][1:]]
+    if created_tracks:
+        conn.send_command(
+            "batch",
+            {
+                "commands": [
+                    {
+                        "type": "set_track_name",
+                        "params": params(
+                            track_index=idx,
+                            name=spec.get("name", f"Track {idx}"),
+                            expected_track_id=tid,
+                        ),
+                    }
+                    for (idx, tid), spec in zip(created_tracks, tracks)
+                ]
+            },
+        )
     report = []
-    for idx, spec in zip(indices, tracks):
+    for (idx, tid), spec in zip(created_tracks, tracks):
         entry = {"track_index": idx, "name": spec.get("name")}
         query = spec.get("instrument")
         if query:
@@ -501,11 +604,18 @@ def setup_session(ctx: Context, tempo: float, tracks: list[dict]) -> str:
             matches = found.get("matches", [])
             if matches:
                 conn.send_command(
-                    "load_browser_item", {"track_index": idx, "item_uri": matches[0]["uri"]}
+                    "load_browser_item",
+                    params(track_index=idx, item_uri=matches[0]["uri"], expected_track_id=tid),
                 )
                 entry["loaded"] = matches[0]["name"]
             else:
                 entry["loaded"] = None
-                entry["note"] = f"no browser match for '{query}'"
+                entry["note"] = (
+                    f"browser search incomplete for '{query}'; narrow the category/query"
+                    if found.get("partial")
+                    else f"no browser match for '{query}'"
+                )
+            entry["search_partial"] = bool(found.get("partial"))
+            entry["search_limit_reasons"] = found.get("limit_reasons", [])
         report.append(entry)
-    return json.dumps({"tempo": tempo, "tracks": report}, indent=2)
+    return {"tempo": tempo, "tracks": report}
