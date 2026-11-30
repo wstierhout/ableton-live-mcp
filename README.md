@@ -20,38 +20,11 @@ A Remote Script runs inside Live and exposes the Live API over a local socket. T
 MCP server turns that into typed, validated tools that an AI can call correctly,
 with per-tool documentation, read-only and destructive hints, and workflow prompts.
 
-## 2.0 release
-
-Version **2.0** consolidates the MCP surface from 156 legacy 1.x single-property tools
-down to **73 cohesive, typed tools** (cutting schema token overhead ~30% and
-enabling multi-field patches like `set_track_settings`, `set_clip_settings`, and
-`set_session_settings` in one call) with zero lost capability. Highlights include:
-
-- **Clip automation & parameter conversion**: hold durations, bounded ramps,
-  `read_automation`, multi-parameter `set_device_parameter(..., values={...})`
-  patches, generic display-unit conversion and bounds across native and third-party
-  VST/AU plugins, VST3-first browser search, and honest AU/VST limitation hints.
-- **Live 12.3/12.4 device & rack assembly + plugin control**: `insert_device`,
-  `move_device`, `insert_rack_chain`, positioned `load_browser_item(..., device_index=...)`,
-  and `get_plugin_info` / `set_plugin_state`, plus Live 12.4 `.als`
-  VST3/VST2/AU/Max for Live device detection in `inspect_als`.
-- **Compact `bar|beat` MIDI notation**: `write_clip_notation` and `read_clip_notation`
-  for 3–5× smaller MIDI payloads and round-trip clip editing.
-- **Closed-loop audio analysis ("AI Ears") & timeout-proof capture**: calibrated LUFS,
-  true peak, 7-band spectrum, stereo image, A/B `compare_audio_files`, inline
-  spectrogram PNGs (`visualize_audio_file`), and long-polling `record_section` with
-  playhead-stall protection.
-- **Bridge protocol 2 & performance**: fast `Live.Base.Timer` dispatch, cached browser
-  search, return-track settings, and mutation receipts.
-
-See the [2.0.1 changelog](https://github.com/wstierhout/ableton-live-mcp/blob/main/CHANGELOG.md#201--2026-11-30) for full details. Live validation for 2.0
-targets macOS with Ableton Live 12.4.16; Windows and Live 11 compatibility code is
-retained, but those environments remain unverified.
-
 ## Quickstart
 
 For the validated release target, use macOS, Ableton Live 12.4.16, Python 3.10+, and [uv](https://docs.astral.sh/uv/)
-(`brew install uv`).
+(`brew install uv`). Windows and Live 11 compatibility code is included but not yet
+verified.
 
 > **Package name note:** The PyPI package is **`mcp-server-ableton-live`**.
 > `ableton-live-mcp` and `ableton-mcp` on PyPI are unrelated third-party packages —
@@ -76,7 +49,9 @@ claude mcp add AbletonMCP -s user -- uvx mcp-server-ableton-live@2.0.1
 
 > **Upgrading from 1.x or 2.0.0:** bump the pinned `@version` in your client config
 > (in Claude Code, run `claude mcp remove AbletonMCP -s user` before re-adding),
-> rerun `uvx mcp-server-ableton-live@2.0.1 install`, and restart Live.
+> rerun `uvx mcp-server-ableton-live@2.0.1 install`, and restart Live. 2.0 replaced
+> the 156 single-property 1.x tools with 73 consolidated ones; see the
+> [changelog](https://github.com/wstierhout/ableton-live-mcp/blob/main/CHANGELOG.md#200--2026-11-30).
 
 Claude Desktop or Cursor, in the `mcpServers` block of the config file:
 
