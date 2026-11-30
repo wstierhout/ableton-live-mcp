@@ -224,15 +224,34 @@ def test_timeout_before_start_never_applies_late(bridge):
 
 
 def test_timeout_after_start_reports_uncertain_then_receipt_completes(bridge):
-    bridge._COMMAND_TIMEOUTS = {"create_midi_track": 0.01}
+    bridge._COMMAND_TIMEOUTS = {"create_midi_track": 0.08}
+    started, release = threading.Event(), threading.Event()
 
     def slow(index):
-        time.sleep(0.04)
+        started.set()
+        assert release.wait(2.0)
         return {"index": 0}
 
     bridge._create_midi_track = slow
-    response = bridge.dispatch({"type": "create_midi_track", "operation_id": "slow"})
-    assert response["details"]["may_have_applied"] is True
+    replies = []
+    worker = threading.Thread(
+        target=lambda: replies.append(
+            bridge._process_command({"type": "create_midi_track", "operation_id": "slow"})
+        )
+    )
+    worker.start()
+    deadline = time.monotonic() + 2.0
+    while not bridge.pending and time.monotonic() < deadline:
+        time.sleep(0.001)
+    runner = threading.Thread(target=bridge.pending.pop(0))
+    runner.start()
+    assert started.wait(1.0)
+    worker.join(2.0)
+    assert not worker.is_alive()
+    assert replies[0]["details"]["may_have_applied"] is True
+    release.set()
+    runner.join(2.0)
+    assert not runner.is_alive()
     assert bridge._get_operation_status("slow")["state"] == "completed"
 
 
@@ -1772,3 +1791,127 @@ def test_simpler_chain_target_preflight_and_rich_track_info(bridge, tmp_path):
     )
     dup = bridge.dispatch({"type": "duplicate_track", "params": {"track_index": 0}})["result"]
     assert dup["index"] == 2 and dup["name"] == "Group Copy" and dup["track_count"] == 4
+
+
+def test_patch_201_live11_notes_deadline_fallback_and_preflight(bridge, bridge_module, monkeypatch):
+    S = SimpleNamespace
+
+    # 1. Live 11.0 clip exposes get_notes_extended / add_new_notes / remove_notes_extended
+    #    without get_all_notes_extended (Live 11.1+). Both edit_notes and get_clip_notes work.
+    monkeypatch.setitem(sys.modules, "Live", S(Clip=S(MidiNoteSpecification=S)))
+    stored = [
+        S(
+            pitch=60,
+            start_time=0.0,
+            duration=1.0,
+            velocity=100,
+            mute=False,
+            probability=0.8,
+            velocity_deviation=5.0,
+            release_velocity=50.0,
+        )
+    ]
+    clip = S(
+        name="Live11Clip",
+        is_midi_clip=True,
+        length=4.0,
+        get_notes_extended=lambda *a: tuple(stored),
+        remove_notes_extended=lambda *a: None,
+        add_new_notes=lambda specs: stored.extend(specs),
+    )
+    track = S(
+        name="Keys",
+        clip_slots=[S(has_clip=True, clip=clip)],
+        devices=[],
+        has_midi_input=True,
+        has_audio_input=False,
+    )
+    bridge._song.tracks = [track]
+
+    edited = bridge.dispatch(
+        {
+            "type": "edit_notes",
+            "params": {
+                "track_index": 0,
+                "clip_index": 0,
+                "add": [{"pitch": 64, "start_time": 1.0, "duration": 1.0, "velocity": 90}],
+                "remove": [],
+            },
+        }
+    )
+    assert edited["status"] == "success" and edited["result"]["note_count"] == 2
+    read = bridge.dispatch(
+        {"type": "get_clip_notes", "params": {"track_index": 0, "clip_index": 0}}
+    )
+    assert read["status"] == "success"
+    assert read["result"]["notes"][0]["probability"] == 0.8
+
+    # 2. Capability reporting gates device_assembly on runtime insert_device availability,
+    #    and _insert_device error references load_browser_item (not removed V1 name).
+    session = bridge.dispatch({"type": "get_session_info", "params": {}})["result"]
+    assert "device_assembly" not in session["capabilities"]
+    ins = bridge.dispatch(
+        {
+            "type": "insert_device",
+            "params": {"track_index": 0, "device_name": "EQ Eight"},
+        }
+    )
+    assert ins["status"] == "error"
+    assert ins["details"]["may_have_applied"] is False
+    assert "load_browser_item" in ins["message"]
+    assert "load_instrument_or_effect" not in ins["message"]
+
+    # 3. create_take_lane preflight fails cleanly with may_have_applied: false on pre-12.2.
+    tl = bridge.dispatch({"type": "create_take_lane", "params": {"track_index": 0}})
+    assert tl["status"] == "error"
+    assert tl["details"]["may_have_applied"] is False
+    assert "12.2+" in tl["message"]
+
+    # 4. Expired dispatch budget cancels inside main_thread_task even while state is still queued.
+    now = [100.0]
+    monkeypatch.setattr(bridge_module.time, "monotonic", lambda: now[0])
+    scheduled, resume_worker = threading.Event(), threading.Event()
+    orig_schedule = bridge._schedule_main
+
+    def pause_before_wait(cb, on_disconnect=None):
+        orig_schedule(cb, on_disconnect=on_disconnect)
+        scheduled.set()
+        assert resume_worker.wait(2.0)
+
+    monkeypatch.setattr(bridge, "_schedule_main", pause_before_wait)
+    bridge._COMMAND_TIMEOUTS = {"create_midi_track": 0.01}
+    bridge._create_midi_track = lambda index: bridge.edits.append("late")
+    replies = []
+    worker = threading.Thread(
+        target=lambda: replies.append(
+            bridge._process_command({"type": "create_midi_track", "operation_id": "late-op"})
+        )
+    )
+    worker.start()
+    assert scheduled.wait(1.0)
+    now[0] = 101.0  # past reply_deadline while worker has not entered queue.get() yet
+    bridge.pending.pop(0)()
+    assert bridge._get_operation_status("late-op")["state"] == "cancelled_before_start"
+    resume_worker.set()
+    worker.join(1.0)
+    assert bridge.edits == []
+    assert replies[0]["status"] == "error"
+    assert replies[0]["details"]["state"] == "cancelled_before_start"
+    assert replies[0]["details"]["may_have_applied"] is False
+
+    # 5. Live 11 schedule_message fallback drains pending on_disconnect hooks on disconnect().
+    monkeypatch.setattr(bridge, "_schedule_main", orig_schedule)
+    bridge._main_queue_lock = threading.Lock()
+    bridge._dispatch_timer = None
+    bridge._disconnected = False
+    bridge.running = True
+    bridge.server = None
+    bridge.server_thread = None
+    bridge.client_sockets = []
+    bridge.client_threads = []
+    bridge._client_sockets_lock = threading.Lock()
+    monkeypatch.setattr(bridge_module, "ControlSurface", S(disconnect=lambda self: None))
+    disconnected = []
+    bridge._schedule_main(lambda: None, on_disconnect=lambda: disconnected.append(True))
+    bridge.disconnect()
+    assert disconnected == [True]

@@ -261,3 +261,64 @@ def test_als_extracts_live12_vst3_vst2_au_and_m4l_device_names(tmp_path):
         "FX Rack",
         "ParamEQ 3",
     ]
+
+
+def test_als_decodes_mixer_time_signature_and_skips_disabled_notes_in_key_detection(tmp_path):
+    from ableton_live_mcp.tools import keys
+
+    # 303 = 3 * 99 + (7 - 1) -> 7/8 in Ableton Live's encoded mixer TimeSignature/Manual.
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <Ableton MajorVersion="5" MinorVersion="12.0_12049" Creator="Ableton Live 12.4">
+      <LiveSet>
+        <Tracks>
+          <MidiTrack>
+            <Name><EffectiveName Value="Keys"/></Name>
+            <DeviceChain>
+              <MainSequencer><ClipSlotList><ClipSlot><ClipSlot><Value>
+                <MidiClip>
+                  <CurrentStart Value="0"/><CurrentEnd Value="8"/>
+                  <Name Value="Chords"/>
+                  <Notes><KeyTracks>
+                    <KeyTrack><MidiKey Value="60"/><Notes>
+                      <MidiNoteEvent Time="0" Duration="2" Velocity="100" IsEnabled="true"/>
+                    </Notes></KeyTrack>
+                    <KeyTrack><MidiKey Value="64"/><Notes>
+                      <MidiNoteEvent Time="0" Duration="2" Velocity="100"/>
+                    </Notes></KeyTrack>
+                    <KeyTrack><MidiKey Value="67"/><Notes>
+                      <MidiNoteEvent Time="0" Duration="2" Velocity="100"/>
+                    </Notes></KeyTrack>
+                    <KeyTrack><MidiKey Value="61"/><Notes>
+                      <MidiNoteEvent Time="0" Duration="8" Velocity="127" IsEnabled="false"/>
+                    </Notes></KeyTrack>
+                  </KeyTracks></Notes>
+                </MidiClip>
+              </Value></ClipSlot></ClipSlot></ClipSlotList></MainSequencer>
+              <DeviceChain><Devices/></DeviceChain>
+            </DeviceChain>
+          </MidiTrack>
+        </Tracks>
+        <MainTrack>
+          <Name><EffectiveName Value="Main"/></Name>
+          <DeviceChain>
+            <Mixer>
+              <Tempo><Manual Value="110.0"/></Tempo>
+              <TimeSignature><Manual Value="303"/></TimeSignature>
+            </Mixer>
+            <DeviceChain><Devices/></DeviceChain>
+          </DeviceChain>
+        </MainTrack>
+      </LiveSet>
+    </Ableton>"""
+    als_path = _write_als(tmp_path, xml, "meter_and_mute.als")
+    summary = offline.inspect_als(als_path, view="summary", refresh=True)
+    assert summary["time_signature"] == "7/8"
+
+    data, err = _load(als_path, refresh=True)
+    assert err is None
+    muted = [n for n in data["tracks"][0]["clips"][0]["notes"] if n.get("mute")]
+    assert [n["pitch"] for n in muted] == [61]
+
+    detected = keys.detect_key(scope="als", path=als_path)
+    assert detected["note_count"] == 3
+    assert detected["key"] == "C major"

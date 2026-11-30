@@ -4,8 +4,8 @@
 
 [![CI](https://github.com/wstierhout/ableton-live-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/wstierhout/ableton-live-mcp/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/wstierhout/ableton-live-mcp)](https://github.com/wstierhout/ableton-live-mcp/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/wstierhout/ableton-live-mcp/blob/main/LICENSE)
+[![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://github.com/wstierhout/ableton-live-mcp/blob/main/pyproject.toml)
 [![Glama tool quality](https://glama.ai/mcp/servers/wstierhout/ableton-live-mcp/badges/score.svg)](https://glama.ai/mcp/servers/wstierhout/ableton-live-mcp)
 
 **Website and installation guide: [abletonmcp.com](https://abletonmcp.com)**
@@ -22,7 +22,7 @@ with per-tool documentation, read-only and destructive hints, and workflow promp
 
 ## 2.0 release
 
-Version **2.0.0** consolidates the MCP surface from 166 legacy single-property tools
+Version **2.0** consolidates the MCP surface from 156 legacy 1.x single-property tools
 down to **73 cohesive, typed tools** (cutting schema token overhead ~30% and
 enabling multi-field patches like `set_track_settings`, `set_clip_settings`, and
 `set_session_settings` in one call) with zero lost capability. Highlights include:
@@ -44,7 +44,7 @@ enabling multi-field patches like `set_track_settings`, `set_clip_settings`, and
 - **Bridge protocol 2 & performance**: fast `Live.Base.Timer` dispatch, cached browser
   search, return-track settings, and mutation receipts.
 
-See the [2.0.0 changelog](CHANGELOG.md#200) for full details. Live validation for 2.0.0
+See the [2.0.1 changelog](https://github.com/wstierhout/ableton-live-mcp/blob/main/CHANGELOG.md#201--2026-11-30) for full details. Live validation for 2.0
 targets macOS with Ableton Live 12.4.16; Windows and Live 11 compatibility code is
 retained, but those environments remain unverified.
 
@@ -55,14 +55,14 @@ For the validated release target, use macOS, Ableton Live 12.4.16, Python 3.10+,
 
 > **Package name note:** The PyPI package is **`mcp-server-ableton-live`**.
 > `ableton-live-mcp` and `ableton-mcp` on PyPI are unrelated third-party packages —
-> always launch with `uvx mcp-server-ableton-live@2.0.0`.
+> always launch with `uvx mcp-server-ableton-live@2.0.1`.
 
 **1. Register the MCP server.**
 
 Codex (local desktop, CLI or IDE host):
 
 ```bash
-codex mcp add ableton -- uvx mcp-server-ableton-live@2.0.0
+codex mcp add ableton -- uvx mcp-server-ableton-live@2.0.1
 codex mcp list
 ```
 
@@ -71,8 +71,12 @@ For manual configuration and troubleshooting, see the [Codex guide](https://able
 Claude Code:
 
 ```bash
-claude mcp add AbletonMCP -s user -- uvx mcp-server-ableton-live@2.0.0
+claude mcp add AbletonMCP -s user -- uvx mcp-server-ableton-live@2.0.1
 ```
+
+> **Upgrading from 1.x or 2.0.0:** bump the pinned `@version` in your client config
+> (in Claude Code, run `claude mcp remove AbletonMCP -s user` before re-adding),
+> rerun `uvx mcp-server-ableton-live@2.0.1 install`, and restart Live.
 
 Claude Desktop or Cursor, in the `mcpServers` block of the config file:
 
@@ -81,7 +85,7 @@ Claude Desktop or Cursor, in the `mcpServers` block of the config file:
   "mcpServers": {
     "AbletonMCP": {
       "command": "uvx",
-      "args": ["mcp-server-ableton-live@2.0.0"]
+      "args": ["mcp-server-ableton-live@2.0.1"]
     }
   }
 }
@@ -91,7 +95,7 @@ Claude Desktop or Cursor, in the `mcpServers` block of the config file:
 Library:
 
 ```bash
-uvx mcp-server-ableton-live@2.0.0 install
+uvx mcp-server-ableton-live@2.0.1 install
 ```
 
 Then activate the bridge in Live:
@@ -111,16 +115,17 @@ This selection is required for every MCP client. Installation copies
 the Remote Script; selecting the Control Surface starts it inside Live. The bridge
 uses a local socket, so its row does not need hardware MIDI input/output ports.
 
-Rerun `uvx mcp-server-ableton-live@2.0.0 install` after upgrading from 1.x — it
-automatically backs up and upgrades unmodified official 1.x scripts (just restart Live;
-your Control Surface selection stays intact). See Ableton's
+Rerun `uvx mcp-server-ableton-live@2.0.1 install` after upgrading from 1.x or 2.0.0 —
+it automatically backs up and upgrades unmodified official scripts (restart Live after
+upgrading; your Control Surface selection stays intact, and remember to bump your MCP
+client's `@version` pin). See Ableton's
 [guide to third-party Remote Scripts](https://help.ableton.com/hc/en-us/articles/209072009-Installing-third-party-remote-scripts)
 if the entry does not appear.
 
 **3. Check the setup.**
 
 ```bash
-uvx mcp-server-ableton-live@2.0.0 doctor --json
+uvx mcp-server-ableton-live@2.0.1 doctor --json
 ```
 
 Use the same `--user-library "/path/to/User Library"` for install and doctor if your
@@ -255,7 +260,7 @@ Unset loads everything.
   key estimate as complete coverage.
 
 The reliability updates require bridge protocol 2; rerun
-`uvx mcp-server-ableton-live@2.0.0 install` and restart Live after updating. `uv`
+`uvx mcp-server-ableton-live@2.0.1 install` and restart Live after updating. `uv`
 remains the installation and launch tool. Audio calculations use an optional native
 module supplied in platform wheels; a universal Python wheel provides a compiler-free
 fallback where no native wheel matches. Source builds can select that fallback with
@@ -279,7 +284,7 @@ compatible.
 
 The Remote Script listens on `127.0.0.1:9877` with no authentication. It is bound to
 loopback so only local processes can reach it. Do not forward that port or change the
-bind address to a public interface. See [SECURITY.md](SECURITY.md).
+bind address to a public interface. See [SECURITY.md](https://github.com/wstierhout/ableton-live-mcp/blob/main/SECURITY.md).
 
 ## Development
 
@@ -290,7 +295,7 @@ ableton_live_mcp/
   connection.py    socket client to the Remote Script
   cli.py           install / uninstall / doctor subcommands
   tools/           session, tracks, clips, devices, browser, arrangement,
-                   generators, prompts
+                   generators, audio, analysis, offline, recipes, prompts
   remote_script/
     __init__.py    the Live-side script and its command dispatch tables
 tests/             protocol, dispatch-contract, and registration tests
@@ -333,7 +338,7 @@ saved `.als`, `.adg`, and `.adv` files without launching Live.
 
 Any client that can launch a local stdio MCP server can use it, including Claude
 Desktop, Claude Code, Cursor, Codex, and compatible IDEs. The canonical command is
-`uvx mcp-server-ableton-live`.
+`uvx mcp-server-ableton-live@2.0.1`.
 
 ### Is this an official Ableton product?
 

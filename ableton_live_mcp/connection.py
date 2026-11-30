@@ -39,7 +39,7 @@ _NOT_CONNECTED_MSG = (
     "Not connected to Ableton. Start Live, select AbletonMCP as the "
     "Control Surface (Settings > Tempo & MIDI > MIDI; older versions: "
     "Link, Tempo & MIDI or Link/MIDI > MIDI), set Input/Output to None, and run "
-    "`mcp-server-ableton-live doctor`."
+    f"`{UVX_COMMAND} doctor`."
 )
 
 
@@ -264,14 +264,15 @@ class AbletonConnection:
         payload = json.dumps(command, allow_nan=False).encode("utf-8")
         if len(payload) > MAX_REQUEST_BYTES:
             raise AbletonCommandError(
-                "Request exceeds the bridge's 10 MiB limit; split the work before editing"
+                "Request exceeds the bridge's 10 MiB limit; split the work before editing",
+                {"may_have_applied": False},
             )
         timeout = command_timeout(command_type, params)
 
         with self._io_lock:
             check_command_cancelled()
             if not self.sock and not self.connect():
-                raise AbletonNotConnectedError(_NOT_CONNECTED_MSG)
+                raise AbletonNotConnectedError(_NOT_CONNECTED_MSG, {"may_have_applied": False})
             if command_type not in READ_COMMANDS:
                 self._require_edit_protocol(operation_id)
             try:
@@ -333,7 +334,7 @@ class AbletonConnection:
                 self.disconnect()
                 raise AbletonConnectionLostError(
                     f"Connection to Ableton lost ({e}). Is Live still running? "
-                    "Run `mcp-server-ableton-live doctor` to diagnose. "
+                    f"Run `{UVX_COMMAND} doctor` to diagnose. "
                     "Inspect state before repeating an edit.",
                     {"operation_id": operation_id, "state": "unknown", "may_have_applied": True},
                 ) from None
@@ -423,7 +424,7 @@ def get_ableton_connection() -> AbletonConnection:
                 time.sleep(1.0)
 
         logger.error("Failed to connect to Ableton after multiple attempts")
-        raise AbletonNotConnectedError(_NOT_CONNECTED_MSG)
+        raise AbletonNotConnectedError(_NOT_CONNECTED_MSG, {"may_have_applied": False})
 
 
 def disconnect_ableton() -> None:

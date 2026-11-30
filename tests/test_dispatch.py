@@ -86,6 +86,7 @@ def test_client_timeout_exceeds_actual_bridge_wait(bridge, bridge_module, monkey
     from ableton_live_mcp.connection import SOCKET_HEADROOM, command_timeout
 
     waits = []
+    monkeypatch.setattr(bridge_module.time, "monotonic", lambda: 100.0)
     monkeypatch.setattr(
         bridge_module.queue,
         "Queue",

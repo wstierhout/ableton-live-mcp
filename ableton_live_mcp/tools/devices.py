@@ -235,7 +235,7 @@ def set_device_parameter(
     ranges (clamped); strings accept display units ('250 Hz', '-3 dB', '90 ms',
     '0.3 x', '4:1', '25L', 'C', '-12 st') or exact labels ('Off', enum items).
     Pass `chain_index` + `chain_device_index` from get_rack_info for nested rack
-    devices. `track_index` is ignored when `track_type='master'`."""
+    devices (`track_type='track'` only). `track_index` is ignored when `track_type='master'`."""
     if (chain_index is None) != (chain_device_index is None):
         raise ValueError("Pass both chain_index and chain_device_index to target a chain device")
     if values is not None:

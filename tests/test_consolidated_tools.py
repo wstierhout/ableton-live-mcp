@@ -467,3 +467,32 @@ def test_qa_polish_notation_oob_simpler_chain_and_inspect_als_filter(monkeypatch
     assert any(p["name"] == "1 Q A" for p in eq["params"])
     util = device_kb.describe_device("Utility")
     assert any(p["name"] == "Output" for p in util["params"])
+
+
+def test_patch_201_genre_humanize_and_batch_notation_validation(monkeypatch):
+    from ableton_live_mcp.tools import generators, generators_advanced
+
+    seen = {}
+
+    def fake_voice(chords, **kwargs):
+        seen.update(kwargs)
+        return [{"pitch": 60, "start_time": 0.0, "duration": 1.0, "velocity": 80}]
+
+    monkeypatch.setattr(generators_advanced, "voice_progression", fake_voice)
+    monkeypatch.setattr(generators, "_write_clip", lambda *a, **kw: 1)
+    generators.generate_chords(0, 0, mode="genre", genre="lofi", humanize=0)
+    assert seen["humanize"] == 0
+
+    conn, _ = _recorder()
+    monkeypatch.setattr(session, "get_ableton_connection", lambda: conn)
+    with pytest.raises(ValueError, match="track_index"):
+        session.batch_commands([{"type": "write_clip_notation", "params": {"notation": "1|1 C3"}}])
+    with pytest.raises(ValueError, match="track_index"):
+        session.batch_commands(
+            [
+                {
+                    "type": "write_clip_notation",
+                    "params": {"notation": "1|1 C3", "track_index": None, "clip_index": 0},
+                }
+            ]
+        )
