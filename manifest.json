@@ -4,7 +4,7 @@
   "display_name": "Ableton Live",
   "version": "2.0.0",
   "description": "Control Ableton Live with 73 typed tools. Release validation targets macOS and Live 12.4.16; Windows and Live 11 are unverified.",
-  "long_description": "73 consolidated, typed tools for controlling a running Ableton Live set: session and transport, tracks and mixer, clips and bar|beat MIDI notation, unified devices/racks/plugins and automation, the browser, arrangement, AI Ears audio analysis/spectrograms, and built-in generators, plus offline tools that inspect and diff saved .als/.adg files with Live closed. Install the bundled Remote Script with `mcp-server-ableton-live install` during setup and again after package upgrades.",
+  "long_description": "73 consolidated, typed tools for controlling a running Ableton Live set: session and transport, tracks and mixer, clips and bar|beat MIDI notation, unified devices/racks/plugins and automation, the browser, arrangement, AI Ears audio analysis/spectrograms, and built-in generators, plus offline tools that inspect and diff saved .als/.adg files with Live closed. Run `uvx mcp-server-ableton-live@2.0.0 install` during setup and again after package upgrades, then restart Live.",
   "author": {
     "name": "Wouter Stierhout",
     "url": "https://github.com/wstierhout"

@@ -54,22 +54,40 @@ def load_browser_item(
     uri: BrowserItemUri,
     track_index: TrackIndex = 0,
     track_type: TrackType = "track",
+    device_index: Annotated[
+        int | None,
+        Field(
+            ge=-1,
+            description=(
+                "Optional target chain index after loading (-1 appends; 0..N places at "
+                "that slot via move_device on Live 12.3+). Omit to keep Live's default slot."
+            ),
+        ),
+    ] = None,
 ) -> dict:
     """Load a browser preset, instrument, effect, or plugin by URI onto a track, return, or Master.
 
     Obtain `uri` from search_browser or browse_library. `track_index` is ignored
-    when `track_type='master'` (0=Return A for `track_type='return'`). For native
-    Live 12.3+ devices by name without browser search, prefer insert_device."""
+    when `track_type='master'` (0=Return A for `track_type='return'`). Pass
+    `device_index` (Live 12.3+) to place the newly loaded device at a specific
+    chain slot in one call. For native Live 12.3+ devices by name without browser
+    search, prefer insert_device."""
     if not isinstance(uri, str) or not uri.strip():
         raise ValueError("Provide a non-empty browser URI from search_browser")
     conn = get_ableton_connection()
     if track_type == "return":
         return conn.send_command(
-            "load_device_to_return", {"return_index": track_index, "item_uri": uri}
+            "load_device_to_return",
+            params(return_index=track_index, item_uri=uri, device_index=device_index),
         )
     if track_type == "master":
-        return conn.send_command("load_device_to_master", {"item_uri": uri})
-    return conn.send_command("load_browser_item", {"track_index": track_index, "item_uri": uri})
+        return conn.send_command(
+            "load_device_to_master", params(item_uri=uri, device_index=device_index)
+        )
+    return conn.send_command(
+        "load_browser_item",
+        params(track_index=track_index, item_uri=uri, device_index=device_index),
+    )
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
@@ -123,38 +141,32 @@ def get_device_parameters(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
-def set_device_parameter(
-    track_index: TrackIndex,
-    device_index: DeviceIndex,
-    parameter: DeviceParameter,
-    value: DeviceParameterValue,
-    track_type: TrackType = "track",
-    chain_index: ChainIndex = None,
-    chain_device_index: ChainDeviceIndex = None,
-) -> dict:
-    """Set a parameter on a track, return, Master, or nested rack-chain device.
-
-    Read get_device_parameters first. Numbers use native ranges (clamped);
-    strings accept display units ('250 Hz', '-3 dB', '90 ms', '0.3 x', '4:1',
-    '25L', 'C', '-12 st') or exact labels ('Off', enum items). Pass `chain_index`
-    + `chain_device_index` from get_rack_info for nested rack devices.
-    `track_index` is ignored when `track_type='master'`."""
-    if (chain_index is None) != (chain_device_index is None):
-        raise ValueError("Pass both chain_index and chain_device_index to target a chain device")
-    conn = get_ableton_connection()
+def _device_param_command(
+    track_index: int,
+    device_index: int,
+    parameter: str | int,
+    value: float | str,
+    track_type: str,
+    chain_index: int | None,
+    chain_device_index: int | None,
+) -> tuple[str, dict, bool]:
+    if isinstance(value, bool):
+        raise ValueError("Parameter value must be a number or string, not a boolean")
+    if isinstance(value, (int, float)) and not math.isfinite(value):
+        raise ValueError("Parameter value must be finite")
     if chain_index is not None:
         if track_type != "track":
             raise ValueError("chain_index/chain_device_index require track_type='track'")
+        needs_chain_display = False
         if isinstance(value, str):
             try:
                 native = float(value)
             except ValueError:
-                conn.require_capability("chain_display_values")
+                needs_chain_display = True
             else:
                 if not math.isfinite(native):
                     raise ValueError("Parameter value must be finite")
-        return conn.send_command(
+        return (
             "set_chain_device_parameter",
             {
                 "track_index": track_index,
@@ -164,9 +176,10 @@ def set_device_parameter(
                 "parameter": parameter,
                 "value": value,
             },
+            needs_chain_display,
         )
     if track_type == "return":
-        return conn.send_command(
+        return (
             "set_return_device_parameter",
             {
                 "return_index": track_index,
@@ -174,13 +187,15 @@ def set_device_parameter(
                 "parameter": parameter,
                 "value": value,
             },
+            False,
         )
     if track_type == "master":
-        return conn.send_command(
+        return (
             "set_master_device_parameter",
             {"device_index": device_index, "parameter": parameter, "value": value},
+            False,
         )
-    return conn.send_command(
+    return (
         "set_device_parameter",
         {
             "track_index": track_index,
@@ -188,7 +203,87 @@ def set_device_parameter(
             "parameter": parameter,
             "value": value,
         },
+        False,
     )
+
+
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
+def set_device_parameter(
+    track_index: TrackIndex,
+    device_index: DeviceIndex,
+    parameter: DeviceParameter | None = None,
+    value: DeviceParameterValue | None = None,
+    track_type: TrackType = "track",
+    chain_index: ChainIndex = None,
+    chain_device_index: ChainDeviceIndex = None,
+    values: Annotated[
+        dict[str, float | str] | None,
+        Field(
+            description=(
+                "Optional batch mapping of parameter names (or stringified indices like '14') "
+                "to values, e.g. {'Mix': '35 %', 'Delay Left': '250 ms'}. Runs in one "
+                "round-trip; omit `parameter`/`value` when using `values`."
+            )
+        ),
+    ] = None,
+) -> dict:
+    """Set one or more parameters on a track, return, Master, or nested rack-chain device.
+
+    Read get_device_parameters first. Pass `parameter` + `value` for a single
+    parameter, or `values` (`{name_or_index: value, ...}`, up to 128) to patch
+    multiple parameters on the same device in one round-trip. Numbers use native
+    ranges (clamped); strings accept display units ('250 Hz', '-3 dB', '90 ms',
+    '0.3 x', '4:1', '25L', 'C', '-12 st') or exact labels ('Off', enum items).
+    Pass `chain_index` + `chain_device_index` from get_rack_info for nested rack
+    devices. `track_index` is ignored when `track_type='master'`."""
+    if (chain_index is None) != (chain_device_index is None):
+        raise ValueError("Pass both chain_index and chain_device_index to target a chain device")
+    if values is not None:
+        if parameter is not None or value is not None:
+            raise ValueError("Pass either parameter+value or values, not both")
+        if not values:
+            raise ValueError("Provide at least one parameter in values")
+        if len(values) > 128:
+            raise ValueError("At most 128 parameters may be updated per call")
+        items: list[tuple[str | int, float | str]] = []
+        for key, val in values.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("Parameter names in values must be non-empty strings")
+            items.append((key, val))
+    elif parameter is None or value is None:
+        raise ValueError("Provide both parameter and value, or pass a values mapping")
+    else:
+        items = [(parameter, value)]
+
+    built = [
+        _device_param_command(
+            track_index,
+            device_index,
+            param_key,
+            param_val,
+            track_type,
+            chain_index,
+            chain_device_index,
+        )
+        for param_key, param_val in items
+    ]
+    conn = get_ableton_connection()
+    if any(needs_cap for _, _, needs_cap in built):
+        conn.require_capability("chain_display_values")
+    if values is None:
+        cmd, payload, _ = built[0]
+        return conn.send_command(cmd, payload)
+    if len(built) == 1:
+        cmd, payload, _ = built[0]
+        results = [conn.send_command(cmd, payload)]
+    else:
+        batched = conn.send_command(
+            "batch",
+            {"commands": [{"type": cmd, "params": payload} for cmd, payload, _ in built]},
+        )
+        results = [entry.get("result") for entry in batched.get("results", [])]
+    device_name = results[0].get("device") if results and isinstance(results[0], dict) else None
+    return {"device": device_name, "results": results, "count": len(results)}
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
@@ -273,23 +368,54 @@ def rack_variation(
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
 def set_simpler_playback_mode(
-    track_index: TrackIndex, device_index: DeviceIndex, mode: int
+    track_index: TrackIndex,
+    device_index: DeviceIndex,
+    mode: int,
+    chain_index: ChainIndex = None,
+    chain_device_index: ChainDeviceIndex = None,
 ) -> dict:
-    """Set a Simpler device's playback mode: 0=Classic, 1=One-Shot, 2=Slicing."""
+    """Set a Simpler device's playback mode: 0=Classic, 1=One-Shot, 2=Slicing.
+
+    Pass `chain_index` + `chain_device_index` (from get_rack_info) to target a
+    Simpler nested inside a Drum Rack pad or Instrument Rack chain."""
+    if (chain_index is None) != (chain_device_index is None):
+        raise ValueError("Pass both chain_index and chain_device_index to target a chain device")
     return get_ableton_connection().send_command(
         "set_simpler_playback_mode",
-        {"track_index": track_index, "device_index": device_index, "mode": mode},
+        params(
+            track_index=track_index,
+            device_index=device_index,
+            mode=mode,
+            chain_index=chain_index,
+            chain_device_index=chain_device_index,
+        ),
     )
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=True, idempotentHint=True))
-def replace_simpler_sample(track_index: TrackIndex, device_index: DeviceIndex, path: str) -> dict:
+def replace_simpler_sample(
+    track_index: TrackIndex,
+    device_index: DeviceIndex,
+    path: str,
+    chain_index: ChainIndex = None,
+    chain_device_index: ChainDeviceIndex = None,
+) -> dict:
     """Replace a Simpler sample with an absolute local audio-file path (Live 12.4+).
 
-    Replaces musical content: confirm the target and preserve the original set."""
+    Pass `chain_index` + `chain_device_index` (from get_rack_info) to target a
+    Simpler nested inside a Drum Rack pad or Instrument Rack chain. Replaces
+    musical content: confirm the target and preserve the original set."""
+    if (chain_index is None) != (chain_device_index is None):
+        raise ValueError("Pass both chain_index and chain_device_index to target a chain device")
     return get_ableton_connection().send_command(
         "replace_simpler_sample",
-        {"track_index": track_index, "device_index": device_index, "path": path},
+        params(
+            track_index=track_index,
+            device_index=device_index,
+            path=path,
+            chain_index=chain_index,
+            chain_device_index=chain_device_index,
+        ),
     )
 
 

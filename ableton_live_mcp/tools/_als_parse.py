@@ -34,11 +34,6 @@ _RACK_TAGS = {
 
 _PLUGIN_TAGS = {"PluginDevice", "AuPluginDevice", "Vst3PluginDevice", "VstPluginDevice"}
 _M4L_TAGS = {"MxDeviceAudioEffect", "MxDeviceInstrument", "MxDeviceMidiEffect"}
-_PLUGIN_INFO_FORMAT = {
-    "Vst3PluginInfo": "vst3",
-    "VstPluginInfo": "vst2",
-    "AuPluginInfo": "au",
-}
 
 
 # ── element extractors ──
@@ -122,25 +117,6 @@ def _clips(track_elem, include_notes=True):
     return clips
 
 
-def _plugin_format(dev):
-    """Return 'vst3', 'vst2', or 'au' for a saved plugin device element, or None."""
-    if dev.tag not in _PLUGIN_TAGS:
-        return None
-    desc = dev.find("PluginDesc")
-    if desc is not None:
-        for child in list(desc):
-            fmt = _PLUGIN_INFO_FORMAT.get(child.tag)
-            if fmt:
-                return fmt
-    if dev.tag == "AuPluginDevice":
-        return "au"
-    if dev.tag == "Vst3PluginDevice":
-        return "vst3"
-    if dev.tag == "VstPluginDevice":
-        return "vst2"
-    return None
-
-
 def _device_name(dev):
     """A device's display name: user rename, plugin/M4L name, or element tag."""
     name = _val(dev.find("UserName"))
@@ -149,45 +125,32 @@ def _device_name(dev):
         if desc is not None:
             # Prefer direct PlugName/Name on Vst3PluginInfo/VstPluginInfo/AuPluginInfo so
             # an empty nested <Preset><Vst3Preset><Name Value=""/> cannot shadow the name.
-            for info in list(desc):
-                name = _val(info.find("PlugName")) or _val(info.find("Name"))
-                if name:
-                    break
-            if not name:
-                for tag in (".//PlugName", ".//Name"):
-                    for elem in desc.findall(tag):
-                        candidate = _val(elem)
-                        if candidate:
-                            name = candidate
-                            break
-                    if name:
-                        break
-    if not name and dev.tag in _M4L_TAGS:
-        name = _val(dev.find("Name"))
-        if not name:
-            ref = dev.find("PatchRef/FileRef")
-            if ref is not None:
-                raw = _val(ref.find("Name")) or _val(ref.find("RelativePath"))
-                if raw:
-                    stem = Path(raw.replace("\\", "/")).name
-                    name = stem[:-5] if stem.lower().endswith(".amxd") else stem
+            name = next(
+                (
+                    n
+                    for info in desc
+                    if (n := _val(info.find("PlugName")) or _val(info.find("Name")))
+                ),
+                None,
+            ) or next(
+                (
+                    n
+                    for tag in (".//PlugName", ".//Name")
+                    for e in desc.findall(tag)
+                    if (n := _val(e))
+                ),
+                None,
+            )
     if not name:
         name = _val(dev.find("Name"))
+    if not name and dev.tag in _M4L_TAGS:
+        ref = dev.find("PatchRef//FileRef")
+        if ref is not None:
+            raw = _val(ref.find("Name")) or _val(ref.find("Path")) or _val(ref.find("RelativePath"))
+            if raw:
+                stem = Path(raw.replace("\\", "/")).name
+                name = stem[:-5] if stem.lower().endswith(".amxd") else stem
     return name or dev.tag
-
-
-def _device_entry(dev, in_rack=False):
-    entry = {
-        "name": _device_name(dev),
-        "kind": dev.tag,
-        "is_plugin": dev.tag in _PLUGIN_TAGS,
-    }
-    fmt = _plugin_format(dev)
-    if fmt:
-        entry["plugin_format"] = fmt
-    if in_rack:
-        entry["in_rack"] = True
-    return entry
 
 
 def _devices(track_elem):
@@ -209,10 +172,23 @@ def _devices(track_elem):
         return []
     devices = []
     for dev in list(chain):
-        devices.append(_device_entry(dev))
+        devices.append(
+            {
+                "name": _device_name(dev),
+                "kind": dev.tag,
+                "is_plugin": dev.tag in _PLUGIN_TAGS,
+            }
+        )
         if dev.tag in _RACK_TAGS:
             for sub in dev.findall(".//Devices/*"):
-                devices.append(_device_entry(sub, in_rack=True))
+                devices.append(
+                    {
+                        "name": _device_name(sub),
+                        "kind": sub.tag,
+                        "is_plugin": sub.tag in _PLUGIN_TAGS,
+                        "in_rack": True,
+                    }
+                )
     return devices
 
 

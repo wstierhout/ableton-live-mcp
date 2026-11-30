@@ -48,8 +48,8 @@ def get_track_info(
     - track_type='track' (default, requires `track_index`): name/type, mixer,
       sends, populated Session clip_slots, device chain, plus optional routing,
       meters, and group info.
-    - track_type='return': lists all return tracks (or filters to `track_index`).
-    - track_type='master': returns Master volume/pan and smoothed output meters."""
+    - track_type='return': lists all return tracks (mixer + devices; filter with `track_index`).
+    - track_type='master': returns Master volume/pan, devices, and smoothed output meters."""
     conn = get_ableton_connection()
     if track_type == "return":
         returns = conn.send_command("get_return_tracks")
@@ -96,7 +96,8 @@ def create_track(
 
     - kind='midi' | 'audio': inserts at `index` (-1 appends) and optionally
       renames it when `name` is provided.
-    - kind='return': appends a new Return send bus.
+    - kind='return': appends a new Return send bus (optionally renames when `name` is set;
+      Live auto-prefixes letters like 'A-'/'B-', so pass 'Delay' rather than 'C-Delay').
     - kind='take_lane': adds a comping take lane to `track_index`."""
     conn = get_ableton_connection()
     if kind == "take_lane":
@@ -106,21 +107,21 @@ def create_track(
             raise ValueError("kind='take_lane' does not accept `name`")
         return conn.send_command("create_take_lane", {"track_index": track_index})
     if kind == "return":
-        if name is not None:
-            raise ValueError("kind='return' does not support immediate rename")
-        return conn.send_command("create_return_track")
-    cmd = "create_midi_track" if kind == "midi" else "create_audio_track"
-    created = conn.send_command(cmd, {"index": index})
+        created = conn.send_command("create_return_track")
+    else:
+        cmd = "create_midi_track" if kind == "midi" else "create_audio_track"
+        created = conn.send_command(cmd, {"index": index})
     if name is not None and "index" in created:
-        conn.send_command(
+        renamed = conn.send_command(
             "set_track_name",
             params(
                 track_index=created["index"],
                 name=name,
+                track_type="return" if kind == "return" else None,
                 expected_track_id=created.get("id"),
             ),
         )
-        created["name"] = name
+        created["name"] = renamed.get("name", name) if isinstance(renamed, dict) else name
     return created
 
 
@@ -135,7 +136,7 @@ def duplicate_track(track_index: TrackIndex) -> dict:
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
 def set_track_settings(
     track_index: TrackIndex | None = None,
-    track_type: Literal["track", "master"] = "track",
+    track_type: TrackType = "track",
     name: OptionalDisplayName = None,
     volume: Annotated[
         float | None, Field(ge=0, le=1, description="Fader volume 0.0-1.0 where 0.85 = 0 dB unity.")
@@ -169,33 +170,35 @@ def set_track_settings(
         Field(description="Optional stable track id from get_session_snapshot to guard edits."),
     ] = None,
 ) -> dict:
-    """Update one or more mixer, routing, or display properties on a track (or Master) in one call.
+    """Update one or more mixer, routing, or display properties on a track, return, or Master.
 
     Omitted fields stay unchanged. For track_type='master', supports `volume`
-    and `crossfader`. Get valid routing display names from
-    get_track_info(track_index, include_routing=true)."""
+    and `crossfader`. For track_type='return', supports `name`, `volume`,
+    `pan`, `mute`, `solo`, and `color_index` (0=Return A). Get valid routing
+    display names from get_track_info(track_index, include_routing=true)."""
     conn = get_ableton_connection()
+    regular_only_fields = (
+        ("arm", arm),
+        ("monitoring", monitoring),
+        ("crossfade_assign", crossfade_assign),
+        ("folded", folded),
+        ("sends", sends),
+        ("input_routing_type", input_routing_type),
+        ("input_routing_channel", input_routing_channel),
+        ("output_routing_type", output_routing_type),
+        ("output_routing_channel", output_routing_channel),
+    )
     if track_type == "master":
-        track_only = [
-            k
-            for k, v in (
-                ("name", name),
-                ("pan", pan),
-                ("mute", mute),
-                ("solo", solo),
-                ("arm", arm),
-                ("color_index", color_index),
-                ("monitoring", monitoring),
-                ("crossfade_assign", crossfade_assign),
-                ("folded", folded),
-                ("sends", sends),
-                ("input_routing_type", input_routing_type),
-                ("input_routing_channel", input_routing_channel),
-                ("output_routing_type", output_routing_type),
-                ("output_routing_channel", output_routing_channel),
-            )
-            if v is not None
-        ]
+        master_unsupported = (
+            ("name", name),
+            ("pan", pan),
+            ("mute", mute),
+            ("solo", solo),
+            ("color_index", color_index),
+            ("expected_track_id", expected_track_id),
+            *regular_only_fields,
+        )
+        track_only = [k for k, v in master_unsupported if v is not None]
         if track_only:
             raise ValueError(
                 f"track_type='master' supports only volume and crossfader; got {', '.join(track_only)}"
@@ -208,13 +211,27 @@ def set_track_settings(
         return run_settings_commands(conn, cmds, context={"track_type": "master"})
 
     if track_index is None:
-        raise ValueError("track_index is required when track_type='track'")
+        raise ValueError(f"track_index is required when track_type='{track_type}'")
     if crossfader is not None:
         raise ValueError(
             "crossfader is a Master setting; use track_type='master' or set_session_settings"
         )
+    if track_type == "return":
+        unsupported = [
+            k
+            for k, v in (*regular_only_fields, ("expected_track_id", expected_track_id))
+            if v is not None
+        ]
+        if unsupported:
+            raise ValueError(
+                "track_type='return' supports name, volume, pan, mute, solo, and color_index; "
+                f"got {', '.join(unsupported)}"
+            )
 
-    base = params(track_index=track_index, expected_track_id=expected_track_id)
+    target = params(
+        track_index=track_index, track_type="return" if track_type == "return" else None
+    )
+    base = params(**target, expected_track_id=expected_track_id)
     cmds = []
     if name is not None:
         cmds.append(("set_track_name", {**base, "name": name}))
@@ -249,7 +266,7 @@ def set_track_settings(
             cmds.append(
                 ("set_track_routing", {**base, "field": field_name, "display_name": display_name})
             )
-    return run_settings_commands(conn, cmds, context={"track_index": track_index})
+    return run_settings_commands(conn, cmds, context=target)
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
@@ -263,10 +280,13 @@ def delete_track(
     Inspect get_arrangement_clips before deleting a regular track, and pass
     `expected_track_id` from get_session_snapshot to refuse a stale index.
     Later track indices shift down by one."""
-    conn = get_ableton_connection()
     if track_type == "return":
-        return conn.send_command("delete_return_track", {"return_index": track_index})
-    return conn.send_command(
+        if expected_track_id is not None:
+            raise ValueError("expected_track_id is only supported for regular tracks")
+        return get_ableton_connection().send_command(
+            "delete_return_track", {"return_index": track_index}
+        )
+    return get_ableton_connection().send_command(
         "delete_track", params(track_index=track_index, expected_track_id=expected_track_id)
     )
 

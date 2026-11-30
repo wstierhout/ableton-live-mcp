@@ -77,9 +77,9 @@ Key capabilities & typical workflow:
      for targeted raw note edits and set_clip_settings for clip metadata/loop/warp.
   5. Inspect parameters with get_device_parameters(..., query="freq") (supports
      track/return/master and nested rack chains via chain_index + chain_device_index
-     from get_rack_info) and set them with set_device_parameter using display
-     units ("250 Hz", "-3 dB") or native values; use write_automation /
-     read_automation for clip envelopes.
+     from get_rack_info) and set them with set_device_parameter (single parameter
+     or batch `values={...}` patch, using display units like "250 Hz", "-3 dB" or
+     native values); use write_automation / read_automation for clip envelopes.
   6. Control transport with transport(action='play'|'stop'|'seek'|...) and global
      settings (tempo, meter, loop, scale, metronome, record) in one call via
      set_session_settings.
@@ -116,6 +116,11 @@ Conventions:
   replaying a fixed count.
 - If every command suddenly times out, a modal dialog is open in Live (e.g.
   trial nag or recovery prompt) — ask the user to dismiss it in Live, then retry.
+- Third-party plugins (VST/AU): Live's API only sees host-exposed automatable
+  parameters and host presets (custom-UI-only controls, internal preset
+  browsers, and >64-param plugins before Live's Configure mode aren't visible).
+  Plugins may also have an internal bypass separate from Live's Device On, and a
+  confirmed parameter write reflects Live's host state rather than audible DSP.
 - history(action='undo'|'redo') operates on Live's native history.
   require_single_undo batches reject unsupported multi-edit requests before applying.
 """

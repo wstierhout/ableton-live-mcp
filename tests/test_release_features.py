@@ -77,11 +77,13 @@ def test_simpler_gate_and_requested_file_are_checked_before_writing(tmp_path, br
     bridge._live_version = lambda: "12.3.0"
     path = tmp_path / "sample.wav"
     path.write_bytes(b"test fixture; validation of audio format belongs to Live")
-    with pytest.raises(ValueError, match="12.4"):
+    with pytest.raises(Exception, match="12.4") as exc1:
         replace(0, 0, str(path))
+    assert exc1.value.details["may_have_applied"] is False
     bridge._live_version = lambda: "12.4.5"
-    with pytest.raises(ValueError, match="absolute"):
+    with pytest.raises(Exception, match="absolute") as exc2:
         replace(0, 0, "relative.wav")
+    assert exc2.value.details["may_have_applied"] is False
     assert not calls
     result = replace(0, 0, str(path))
     assert calls == [str(path)] and result["loaded_path"] == "readback.wav"

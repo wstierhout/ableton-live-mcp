@@ -19,7 +19,13 @@ from pydantic import Field
 
 from .._capture import extract_recording, sample_bounds
 from ..app import mcp
-from ..cancellation import ToolCancelled, cancellable_wait, cleanup_scope, operation_scope
+from ..cancellation import (
+    ToolCancelled,
+    cancellable_wait,
+    check_cancelled,
+    cleanup_scope,
+    operation_scope,
+)
 from ..connection import get_ableton_connection
 
 # Real-time recording runs at 1x playback speed; cap at 5 minutes so typos do
@@ -27,17 +33,18 @@ from ..connection import get_ableton_connection
 MAX_RECORD_SECONDS = 300.0
 DEFAULT_WAIT_SECONDS = 45.0
 MAX_WAIT_SECONDS = 90.0
+STALL_TIMEOUT_SECONDS = 8.0
 _MAX_RETAINED_JOBS = 16
+_STOP_JOIN_TIMEOUT = 15.0
 
 
 class _CaptureJob:
     """Managed background recording job for captures longer than one poll window."""
 
-    def __init__(self, job_id, start_beat, end_beat, tempo, duration, source):
+    def __init__(self, job_id, start_beat, end_beat, duration, source):
         self.id = job_id
         self.start_beat = float(start_beat)
         self.end_beat = float(end_beat)
-        self.tempo = float(tempo)
         self.duration = float(duration)
         self.source = source
         self.started_at = time.monotonic()
@@ -48,22 +55,31 @@ class _CaptureJob:
         self.cancel = threading.Event()
         self.done = threading.Event()
         self.thread = None
-        self._lock = threading.Lock()
 
     def update_beat(self, beat):
-        with self._lock:
-            self.current_beat = float(beat)
+        self.current_beat = float(beat)
+
+    def stop(self):
+        self.cancel.set()
+        if self.thread is not None and self.thread.is_alive():
+            self.thread.join(timeout=_STOP_JOIN_TIMEOUT)
+
+    def terminal_result(self):
+        if self.status == "cancelled":
+            recovery = getattr(self.error, "details", {}).get("recording_recovery", {})
+            return {"status": "cancelled", "job_id": self.id, "recording_recovery": recovery}
+        if self.error is not None:
+            raise self.error
+        return {"status": "completed", "job_id": self.id, **self.result}
 
     def snapshot(self):
-        with self._lock:
-            beat = self.current_beat
-            status = self.status
+        beat = self.current_beat
         span = max(1e-9, self.end_beat - self.start_beat)
         progress = max(0.0, min(1.0, (beat - self.start_beat) / span))
         elapsed = max(0.0, time.monotonic() - self.started_at)
         remaining = max(0.0, self.duration * (1.0 - progress))
         return {
-            "status": status,
+            "status": "recording",
             "job_id": self.id,
             "source": self.source,
             "start_beat": self.start_beat,
@@ -84,22 +100,18 @@ _JOBS_LOCK = threading.Lock()
 _JOBS: OrderedDict[str, _CaptureJob] = OrderedDict()
 
 
-def _active_job() -> _CaptureJob | None:
-    with _JOBS_LOCK:
-        for job in _JOBS.values():
-            if not job.done.is_set():
-                return job
-    return None
+def _raise_if_active_locked() -> None:
+    for existing in _JOBS.values():
+        if not existing.done.is_set():
+            raise ValueError(
+                f"Capture job '{existing.id}' is already recording; "
+                "poll it with job_id or cancel it first"
+            )
 
 
 def _register_job(job: _CaptureJob) -> None:
     with _JOBS_LOCK:
-        for existing in _JOBS.values():
-            if not existing.done.is_set():
-                raise ValueError(
-                    f"Capture job '{existing.id}' is already recording; "
-                    "poll it with job_id or cancel it first"
-                )
+        _raise_if_active_locked()
         _JOBS[job.id] = job
         while len(_JOBS) > _MAX_RETAINED_JOBS:
             oldest_key = next((k for k, v in _JOBS.items() if v.done.is_set()), None)
@@ -121,10 +133,7 @@ def drain_capture_jobs() -> None:
     with _JOBS_LOCK:
         active = [job for job in _JOBS.values() if not job.done.is_set()]
     for job in active:
-        job.cancel.set()
-    for job in active:
-        if job.thread is not None and job.thread.is_alive():
-            job.thread.join(timeout=15.0)
+        job.stop()
 
 
 mcp.register_shutdown_hook(drain_capture_jobs)
@@ -140,7 +149,6 @@ def _execute_record_section(
     source,
     cleanup,
     will_disable_loop,
-    loop_wraps,
     check_loop,
     progress_cb=None,
 ) -> dict:
@@ -153,6 +161,7 @@ def _execute_record_section(
     retain_raw_track = False
     reached_end = False
     recording_started = False
+    playhead_moved = False
     tempo_changed = False
 
     def target():
@@ -208,9 +217,11 @@ def _execute_record_section(
         if not started.get("confirmed"):
             raise RuntimeError("Playback was not confirmed")
         recording_started = True
+        last_beat = float(start_beat)
+        last_advance = time.monotonic()
         # Keep a bounded grace period for count-in and the final polling tick;
         # the five-minute limit describes requested audio, not zero transport slack.
-        deadline = time.monotonic() + min(MAX_RECORD_SECONDS + 30, duration * 2 + 30)
+        deadline = last_advance + min(MAX_RECORD_SECONDS + 30, duration * 2 + 30)
         while True:
             cancellable_wait(0.2)
             state = conn.send_command("get_session_info")
@@ -220,12 +231,23 @@ def _execute_record_section(
             if not state.get("is_playing") or not state.get("record_mode"):
                 raise RuntimeError("Playback/recording changed during the bounce")
             check_loop(state)
+            beat = state["current_song_time"]
             if progress_cb is not None:
-                progress_cb(state["current_song_time"])
-            if state["current_song_time"] >= end_beat:
+                progress_cb(beat)
+            if beat >= end_beat:
                 reached_end = True
                 break
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if abs(beat - last_beat) > 1e-4:
+                playhead_moved = True
+                last_beat = beat
+                last_advance = now
+            elif now - last_advance >= STALL_TIMEOUT_SECONDS:
+                raise RuntimeError(
+                    f"Live's playhead did not advance during capture (stuck at beat {beat:.2f}). "
+                    "Check Live's Audio Engine / Audio Output Device, Count-In, or any open dialog."
+                )
+            if now >= deadline:
                 raise RuntimeError("Recording exceeded its bounded capture time")
         transport("set_record_mode", enabled=False)
         recording_requested = False
@@ -340,6 +362,15 @@ def _execute_record_section(
                 ]
                 if raw_clips:
                     result["raw_file_path"] = raw_clips[-1]["file_path"]
+                elif (
+                    not reached_end
+                    and not playhead_moved
+                    and result["transport_recovery"]["confirmed_stopped"]
+                    and retained is not None
+                    and not retained.get("clips")
+                ):
+                    # Playhead never advanced and Live confirmed stopped with zero clips.
+                    retain_raw_track = False
             # Never rewind during recovery. Position alone cannot establish
             # ownership of a user's intervening seek, even inside the range.
             if cleanup and owned_id and not retain_raw_track:
@@ -373,24 +404,18 @@ def _execute_record_section(
 def _await_job(job: _CaptureJob, wait_seconds: float, *, cancel_job_on_abort: bool = False) -> dict:
     deadline = time.monotonic() + float(wait_seconds)
     try:
-        while not job.done.is_set() and time.monotonic() < deadline:
-            step = min(0.1, max(0.0, deadline - time.monotonic()))
-            if step <= 0:
+        check_cancelled()
+        while not job.done.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 break
-            cancellable_wait(step)
+            cancellable_wait(min(0.1, remaining))
     except ToolCancelled:
         if cancel_job_on_abort and not job.done.is_set():
-            job.cancel.set()
-            if job.thread is not None and job.thread.is_alive():
-                job.thread.join(timeout=15.0)
+            job.stop()
         raise
     if job.done.is_set():
-        if job.status == "cancelled":
-            recovery = getattr(job.error, "details", {}).get("recording_recovery", {})
-            return {"status": "cancelled", "job_id": job.id, "recording_recovery": recovery}
-        if job.error is not None:
-            raise job.error
-        return {"status": "completed", "job_id": job.id, **job.result}
+        return job.terminal_result()
     return job.snapshot()
 
 
@@ -439,13 +464,13 @@ def record_section(
             raise ValueError("Pass either start_beat/end_beat (new capture) or job_id, not both")
         job = _get_job(job_id)
         if cancel:
-            job.cancel.set()
-            if job.thread is not None and job.thread.is_alive():
-                job.thread.join(timeout=15.0)
-            if job.status == "completed" and job.result is not None:
-                return {"status": "completed", "job_id": job.id, **job.result}
-            recovery = getattr(job.error, "details", {}).get("recording_recovery", {})
-            return {"status": "cancelled", "job_id": job.id, "recording_recovery": recovery}
+            job.stop()
+            if not job.done.is_set():
+                raise RuntimeError(
+                    f"Cancellation requested for capture job '{job.id}', but cleanup did not "
+                    f"finish within {_STOP_JOIN_TIMEOUT:.0f}s; poll job_id or inspect Live transport"
+                )
+            return job.terminal_result()
         return _await_job(job, wait_seconds)
 
     if cancel:
@@ -463,12 +488,8 @@ def record_section(
     if not math.isfinite(wait_seconds) or not 0 <= wait_seconds <= MAX_WAIT_SECONDS:
         raise ValueError(f"wait_seconds must be finite in 0..{MAX_WAIT_SECONDS:.0f}")
 
-    existing = _active_job()
-    if existing is not None:
-        raise ValueError(
-            f"Capture job '{existing.id}' is already recording; "
-            "poll it with job_id or cancel it first"
-        )
+    with _JOBS_LOCK:
+        _raise_if_active_locked()
 
     conn = get_ableton_connection()
     conn.require_capability("stable_track_guards")
@@ -517,12 +538,12 @@ def record_section(
             source,
             cleanup,
             will_disable_loop,
-            loop_wraps,
             check_loop,
         )
 
     # Longer captures run in a managed background job with bounded long-polling.
-    job = _CaptureJob(f"rec_{uuid.uuid4().hex[:10]}", start_beat, end_beat, tempo, duration, source)
+    check_cancelled()
+    job = _CaptureJob(f"rec_{uuid.uuid4().hex[:10]}", start_beat, end_beat, duration, source)
     _register_job(job)
 
     def runner():
@@ -538,7 +559,6 @@ def record_section(
                     source,
                     cleanup,
                     will_disable_loop,
-                    loop_wraps,
                     check_loop,
                     progress_cb=job.update_beat,
                 )
@@ -553,5 +573,11 @@ def record_section(
                 job.done.set()
 
     job.thread = threading.Thread(target=runner, name=f"ableton-{job.id}", daemon=True)
-    job.thread.start()
+    try:
+        job.thread.start()
+    except BaseException as exc:
+        job.error = exc
+        job.status = "failed"
+        job.done.set()
+        raise
     return _await_job(job, wait_seconds, cancel_job_on_abort=True)

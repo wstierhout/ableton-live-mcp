@@ -260,7 +260,7 @@ def test_ambiguous_label_is_rejected_at_every_location_before_any_write(bridge, 
 
 
 def test_generic_third_party_display_units_resolve_without_writes(bridge_module):
-    # Log multiplier (e.g. Goodhertz / JUCE '0.3 x' or '0.3×')
+    # Log multiplier (e.g. '0.3 x' or '0.3×')
     mult = Parameter(0.0, 1.0, lambda v: f"{0.1 * (80.0**v):.2f} x")
     native, _ = bridge_module._parameter_value(mult, "0.3 x")
     assert 0.1 * (80.0**native) == pytest.approx(0.3, abs=0.01)
@@ -288,7 +288,7 @@ def test_generic_third_party_display_units_resolve_without_writes(bridge_module)
         pos, _ = bridge_module._parameter_value(attack, req)
         assert 0.05 * (40000.0**pos) == pytest.approx(want_ms, rel=0.01)
 
-    # Pitch, slope, phase angle, BPM, and -oo dB
+    # Pitch, slope, phase angle, and -oo dB
     semi = Parameter(-1.0, 1.0, lambda v: f"{v * 24.0:+.1f} st")
     semi_pos = bridge_module._parameter_value(semi, "-12 st")[0]
     assert semi_pos * 24.0 == pytest.approx(-12.0, abs=0.06)
@@ -300,6 +300,15 @@ def test_generic_third_party_display_units_resolve_without_writes(bridge_module)
         18.0 / 42.0, abs=0.003
     )
     assert bridge_module._parameter_value(gain(unicode=True), "-oo dB") == (-1, None)
+    assert bridge_module._parameter_value(gain(unicode=True), "-\u221edB") == (-1, None)
+
+    # Words starting with inf/oo must not misparse as infinity; post-scale overflow fails cleanly.
+    for word in ("Infinite", "Oops", "OodB"):
+        with pytest.raises(ValueError, match="display text with units"):
+            bridge_module._display_number(word)
+    for huge in ("1" + "0" * 306 + " kHz", "1" + "0" * 306 + " s"):
+        with pytest.raises(ValueError, match="finite"):
+            bridge_module._display_number(huge)
 
     # Raw unitless AU float display rejects unit requests cleanly
     au_raw = Parameter(0.0, 1.0, lambda v: f"{v:.2f}")
@@ -318,10 +327,31 @@ def test_bipolar_pan_and_sentinel_endpoints_resolve_without_writes(bridge_module
 
     pan = Parameter(-1.0, 1.0, pan_disp)
     assert bridge_module._parameter_value(pan, "25L")[0] == pytest.approx(-0.5, abs=0.005)
-    assert bridge_module._parameter_value(pan, "25R")[0] == pytest.approx(0.5, abs=0.005)
+    assert bridge_module._parameter_value(pan, "-25L")[0] == pytest.approx(-0.5, abs=0.005)
+    assert bridge_module._parameter_value(pan, "+25R")[0] == pytest.approx(0.5, abs=0.005)
     assert bridge_module._parameter_value(pan, "C") == (0.0, None)
     with pytest.raises(ValueError, match="unit does not match"):
         bridge_module._parameter_value(pan, "50%L")
+    for bad_signed in ("+25L", "-25R"):
+        with pytest.raises(ValueError, match="display text with units"):
+            bridge_module._display_number(bad_signed)
+
+    # Pan centers formatted as '0.00%' or '0.00' (VST3/JUCE) must remain monotonic.
+    pct_pan = Parameter(
+        -1.0,
+        1.0,
+        lambda v: (
+            "0.00%" if abs(v) < 0.005 else (f"{-v * 50:.2f}%L" if v < 0 else f"{v * 50:.2f}%R")
+        ),
+    )
+    assert bridge_module._parameter_value(pct_pan, "25%L")[0] == pytest.approx(-0.5, abs=0.005)
+    assert bridge_module._parameter_value(pct_pan, "C")[0] == pytest.approx(0.0, abs=0.005)
+    zero_pan = Parameter(
+        -1.0,
+        1.0,
+        lambda v: "0.00" if abs(v) < 0.005 else (f"{-v * 50:.2f}L" if v < 0 else f"{v * 50:.2f}R"),
+    )
+    assert bridge_module._parameter_value(zero_pan, "25R")[0] == pytest.approx(0.5, abs=0.005)
 
     # Asymmetric pan where C is not at the midpoint
     asym = Parameter(
@@ -344,6 +374,17 @@ def test_bipolar_pan_and_sentinel_endpoints_resolve_without_writes(bridge_module
     assert bridge_module._parameter_value(predelay, "500 ms")[0] == pytest.approx(
         490.0 / 1990.0, abs=0.004
     )
+    # Invalid label on a sentinel+numeric knob raises parse error (not continuous-dropdown error).
+    with pytest.raises(ValueError, match="display text with units"):
+        bridge_module._parameter_value(predelay, "Bogus")
+
+    # Continuous VST2-style dropdown reports a clear continuous hint for middle labels.
+    dropdown = Parameter(
+        0.0, 1.0, lambda v: ["Lowpass", "Bandpass", "Highpass", "Notch"][min(3, int(v * 4))]
+    )
+    assert bridge_module._parameter_value(dropdown, "Lowpass") == (0.0, None)
+    with pytest.raises(ValueError, match="continuous"):
+        bridge_module._parameter_value(dropdown, "Bandpass")
 
     # Tempo fraction '1/8' must not misparse as 1 with unit '/8'
     sync = Parameter(0.0, 1.0, lambda v: "1/8" if v <= 0.0 else "1/4")
@@ -368,20 +409,45 @@ def test_device_parameters_include_bounds_format_and_configure_hint(bridge):
     p_gain._value = 2.0 / 3.0
 
     vst = SimpleNamespace(
-        name="Vulf",
+        name="TapeComp",
         class_name="PluginDevice",
         parameters=[p_on, p_gain],
         presets=["Default"],
         selected_preset_index=0,
         is_editor_open=False,
     )
-    au_unconfigured = SimpleNamespace(name="Serum", class_name="AuPluginDevice", parameters=[p_on])
+    vst_presets = SimpleNamespace(
+        name="Synth",
+        class_name="PluginDevice",
+        parameters=[p_on],
+        presets=["Init", "Warm Pad"],
+        selected_preset_index=1,
+        is_editor_open=False,
+    )
+    au_unconfigured = SimpleNamespace(
+        name="PolySynth", class_name="AuPluginDevice", parameters=[p_on]
+    )
+    # AU returning only unitless normalized floats emits unitless hint
+    au_raw_params = [p_on] + [Parameter(0.0, 1.0, lambda v: f"{v:.2f}") for _ in range(2)]
+    au_raw_params[1].name, au_raw_params[2].name = "Input Gain", "Output Gain"
+    au_raw = SimpleNamespace(
+        name="TapeComp AU", class_name="AuPluginDevice", parameters=au_raw_params
+    )
+    # AU with formatted units plus 2 unitless Q knobs must NOT trigger unitless hint under query='Q'
+    au_mixed_params = [p_on, p_gain] + [Parameter(0.0, 1.0, lambda v: f"{v:.2f}") for _ in range(2)]
+    au_mixed_params[2].name, au_mixed_params[3].name = "Filter 1 Q", "Filter 2 Q"
+    au_mixed = SimpleNamespace(
+        name="EQ AU", class_name="AuPluginDevice", parameters=au_mixed_params
+    )
+
     huge_params = [Parameter(0.0, 1.0, lambda v: f"{v * 100:.0f} %") for _ in range(140)]
     for idx, p in enumerate(huge_params):
         p.name = f"Macro {idx}"
-    huge = SimpleNamespace(name="Omnisphere", class_name="PluginDevice", parameters=huge_params)
+    huge = SimpleNamespace(name="MegaSynth", class_name="PluginDevice", parameters=huge_params)
 
-    bridge._song.tracks = [SimpleNamespace(devices=[vst, au_unconfigured, huge])]
+    bridge._song.tracks = [
+        SimpleNamespace(devices=[vst, au_unconfigured, huge, au_raw, au_mixed, vst_presets])
+    ]
 
     vst_res = bridge.dispatch(
         {"type": "get_device_parameters", "params": {"track_index": 0, "device_index": 0}}
@@ -390,23 +456,40 @@ def test_device_parameters_include_bounds_format_and_configure_hint(bridge):
     assert "display_min" not in vst_res["parameters"][0]  # quantized enum skips min/max
     assert vst_res["parameters"][1]["display_min"] == "-24.0 dB"
     assert vst_res["parameters"][1]["display_max"] == "12.0 dB"
-    assert "hint" not in vst_res
+    assert "hint" not in vst_res and "display_bounds_omitted" not in vst_res
 
     info = bridge.dispatch(
         {"type": "get_plugin_info", "params": {"track_index": 0, "device_index": 0}}
     )["result"]
-    assert info["plugin_format"] == "vst"
+    assert info["plugin_format"] == "vst" and "UI window" in info["hint"]
+    info_multi = bridge.dispatch(
+        {"type": "get_plugin_info", "params": {"track_index": 0, "device_index": 5}}
+    )["result"]
+    assert "hint" not in info_multi
 
     unconf = bridge.dispatch(
         {"type": "get_device_parameters", "params": {"track_index": 0, "device_index": 1}}
     )["result"]
     assert unconf["plugin_format"] == "au" and "Configure" in unconf["hint"]
 
-    # Unfiltered >128 params omits display_min/display_max to protect Live's main thread;
+    raw_au_res = bridge.dispatch(
+        {"type": "get_device_parameters", "params": {"track_index": 0, "device_index": 3}}
+    )["result"]
+    assert "unitless" in raw_au_res["hint"]
+    mixed_q_res = bridge.dispatch(
+        {
+            "type": "get_device_parameters",
+            "params": {"track_index": 0, "device_index": 4, "query": "Q"},
+        }
+    )["result"]
+    assert "hint" not in mixed_q_res
+
+    # Unfiltered >128 params omits display_min/display_max and sets display_bounds_omitted;
     # filtered query (<=128) includes them.
     huge_all = bridge.dispatch(
         {"type": "get_device_parameters", "params": {"track_index": 0, "device_index": 2}}
     )["result"]
+    assert huge_all["display_bounds_omitted"] is True
     assert "display_min" not in huge_all["parameters"][0]
     huge_q = bridge.dispatch(
         {
@@ -414,5 +497,102 @@ def test_device_parameters_include_bounds_format_and_configure_hint(bridge):
             "params": {"track_index": 0, "device_index": 2, "query": "Macro 10"},
         }
     )["result"]
+    assert "display_bounds_omitted" not in huge_q
     assert huge_q["parameters"][0]["display_min"] == "0 %"
     assert huge_q["parameters"][0]["display_max"] == "100 %"
+
+
+def test_stringified_numeric_parameter_indices_respect_exact_name_first(bridge):
+    mix = Parameter(0.0, 1.0, lambda v: f"{v * 100:.0f} %")
+    mix.name = "Mix"
+    literal_one = Parameter(0.0, 1.0, lambda v: f"{v * 100:.0f} %")
+    literal_one.name = "1"
+    gain_p = Parameter(-1.0, 1.0, lambda v: f"{v * 12:.1f} dB")
+    gain_p.name = "Gain"
+    device = SimpleNamespace(name="TestFX", parameters=[literal_one, mix, gain_p])
+    bridge._song.tracks = [SimpleNamespace(name="Track", devices=[device])]
+
+    # Exact name "1" (at index 0) beats numeric index 1 ("Mix"), while "2" resolves index 2 ("Gain")
+    batch_res = bridge.dispatch(
+        {
+            "type": "batch",
+            "params": {
+                "commands": [
+                    {
+                        "type": "set_device_parameter",
+                        "params": {
+                            "track_index": 0,
+                            "device_index": 0,
+                            "parameter": "1",
+                            "value": "40 %",
+                        },
+                    },
+                    {
+                        "type": "set_device_parameter",
+                        "params": {
+                            "track_index": 0,
+                            "device_index": 0,
+                            "parameter": "2",
+                            "value": "-6 dB",
+                        },
+                    },
+                ]
+            },
+        }
+    )
+    assert batch_res["status"] == "success", batch_res
+    assert literal_one.value == pytest.approx(0.4, abs=0.01)
+    assert gain_p.value == pytest.approx(-0.5, abs=0.01)
+
+    # Out-of-range stringified index fails cleanly before writing
+    oob = bridge.dispatch(
+        {
+            "type": "set_device_parameter",
+            "params": {"track_index": 0, "device_index": 0, "parameter": "99", "value": 0.5},
+        }
+    )
+    assert oob["status"] == "error"
+    assert "out of range" in oob["message"]
+    assert oob["details"]["may_have_applied"] is False
+
+
+def test_static_str_for_value_plugin_and_exact_endpoints(bridge, bridge_module):
+    # Static str_for_value plugin ignores probe arg and always returns current display.
+    dev_on = enum(["Off", "On"])
+    dev_on.name = "Device On"
+    static_mix = Parameter(0.0, 1.0, lambda _v: "50.0%")
+    static_mix.name = "Mix"
+    static_mix.value = 0.5
+    static_fx = SimpleNamespace(
+        name="DelayFX", class_name="PluginDevice", parameters=[dev_on, static_mix]
+    )
+    bridge._song.tracks = [SimpleNamespace(name="FX", devices=[static_fx])]
+
+    listed = bridge.dispatch(
+        {"type": "get_device_parameters", "params": {"track_index": 0, "device_index": 0}}
+    )["result"]
+    assert "display_min" not in listed["parameters"][1]
+    assert "display_max" not in listed["parameters"][1]
+    assert "constant str_for_value" in listed["hint"]
+
+    err = bridge.dispatch(
+        {
+            "type": "set_device_parameter",
+            "params": {"track_index": 0, "device_index": 0, "parameter": "Mix", "value": "25 %"},
+        }
+    )
+    assert err["status"] == "error"
+    assert "returns constant" in err["message"]
+    assert err["details"]["may_have_applied"] is False
+
+    # Exact endpoints hit 1.0 / 0.0 without drift, and already-exact values stay untouched.
+    pct = Parameter(0.0, 1.0, lambda v: f"{round(v * 100):.0f} %")
+    pct.value = 0.5
+    assert bridge_module._parameter_value(pct, "100 %")[0] == 1.0
+    assert bridge_module._parameter_value(pct, "0 %")[0] == 0.0
+    pct.value = 0.75
+    assert bridge_module._parameter_value(pct, "75 %")[0] == 0.75
+    # Interior plateau centers at midpoint rather than biased low edge.
+    pct.value = 0.0
+    resolved, _ = bridge_module._parameter_value(pct, "50 %")
+    assert resolved == pytest.approx(0.5, abs=0.002)

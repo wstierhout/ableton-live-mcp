@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation & Setup Guide
+    url: https://abletonmcp.com/docs/
+    about: Installation guides, tool reference, and troubleshooting
+  - name: Report a Security Vulnerability
+    url: https://github.com/wstierhout/ableton-live-mcp/security/advisories/new
+    about: Privately report security issues instead of opening a public issue

@@ -1,9 +1,11 @@
 import copy
+import threading
 from types import SimpleNamespace
 
 import pytest
 
-from ableton_live_mcp.cancellation import ToolCancelled
+from ableton_live_mcp.cancellation import ToolCancelled, operation_scope
+from ableton_live_mcp.cancellation import cancellable_wait as real_wait
 from ableton_live_mcp.tools import audio
 
 
@@ -420,10 +422,6 @@ def test_manual_seek_is_never_rewound_by_recovery(monkeypatch, position):
 
 
 def test_long_capture_polls_to_completion_and_rejects_overlap(monkeypatch):
-    import threading
-
-    from ableton_live_mcp.cancellation import cancellable_wait as real_wait
-
     started_wait = threading.Event()
     release_end = threading.Event()
 
@@ -489,10 +487,6 @@ def test_long_capture_polls_to_completion_and_rejects_overlap(monkeypatch):
 
 
 def test_background_capture_cancel_and_shutdown_drain(monkeypatch):
-    import threading
-
-    from ableton_live_mcp.cancellation import cancellable_wait as real_wait
-
     def hold_wait(seconds):
         real_wait(min(seconds, 0.02))
 
@@ -524,4 +518,86 @@ def test_background_capture_cancel_and_shutdown_drain(monkeypatch):
         audio.record_section(0, 8, job_id=started["job_id"])
     with pytest.raises(ValueError, match="Unknown or expired"):
         audio.record_section(job_id="rec_missing")
-    assert threading.active_count() >= 1
+
+
+def test_background_capture_edge_cases_and_playhead_stall_cleanup(monkeypatch):
+    # snapshot() always reports 'recording' even if status transitions before done.set().
+    snap_job = audio._CaptureJob("rec_snap", 0, 100, 50.0, "Resampling")
+    snap_job.status = "completed"
+    assert snap_job.snapshot()["status"] == "recording"
+
+    # cancel=True on an already-failed job re-raises the error rather than claiming 'cancelled'.
+    failed_job = audio._CaptureJob("rec_failed", 0, 100, 50.0, "Resampling")
+    failed_job.status = "failed"
+    failed_job.error = RuntimeError("Live is still recording")
+    failed_job.done.set()
+    audio._register_job(failed_job)
+    with pytest.raises(RuntimeError, match="Live is still recording"):
+        audio.record_section(job_id="rec_failed", cancel=True)
+
+    # cancel=True raises if cleanup thread did not finish before join timeout.
+    stuck_job = audio._CaptureJob("rec_stuck", 0, 100, 50.0, "Resampling")
+    stuck_job.stop = lambda: None  # simulates join timeout leaving done unset
+    audio._register_job(stuck_job)
+    try:
+        with pytest.raises(RuntimeError, match="cleanup did not finish"):
+            audio.record_section(job_id="rec_stuck", cancel=True)
+    finally:
+        stuck_job.done.set()
+
+    # wait_seconds=0 with an already-cancelled caller must not spawn an orphan background job.
+    conn0 = _setup_recording(monkeypatch)
+    cancel_evt = threading.Event()
+    orig_snap = conn0.send_command
+
+    def cancel_after_snap(command, params=None, **kwargs):
+        res = orig_snap(command, params, **kwargs)
+        if command == "get_session_snapshot":
+            cancel_evt.set()
+        return res
+
+    monkeypatch.setattr(conn0, "send_command", cancel_after_snap)
+    with operation_scope(cancel_evt):
+        with pytest.raises(ToolCancelled):
+            audio.record_section(0, 200, wait_seconds=0)
+    assert all(j.done.is_set() for j in audio._JOBS.values())
+
+    # Playhead stall (Audio Engine off) aborts early and cleans up empty Bounce track.
+    monkeypatch.setattr(audio, "STALL_TIMEOUT_SECONDS", 0.05)
+
+    def stalled_wait(seconds):
+        real_wait(min(seconds, 0.015))
+
+    conn_stall = _setup_recording(monkeypatch, on_wait=stalled_wait)
+    orig_stall_send = conn_stall.send_command
+
+    def empty_clips_send(command, params=None, **kwargs):
+        res = orig_stall_send(command, params, **kwargs)
+        if command == "get_arrangement_clips":
+            return {"clips": []}
+        return res
+
+    monkeypatch.setattr(conn_stall, "send_command", empty_clips_send)
+    with pytest.raises(RuntimeError, match="playhead did not advance") as caught:
+        audio.record_section(108, 136, wait_seconds=5.0)
+    recovery = caught.value.details["recording_recovery"]
+    assert recovery["cleaned_up"] is True
+    assert [t["id"] for t in conn_stall.tracks] == ["session:original"]
+
+    # If stop is not confirmed on stall, keep Bounce track rather than deleting a live recording.
+    conn_unstopped = _setup_recording(monkeypatch, on_wait=stalled_wait)
+    orig_unstopped = conn_unstopped.send_command
+
+    def unstopped_send(command, params=None, **kwargs):
+        if command == "stop_playback":
+            raise RuntimeError("Recording ownership changed")
+        res = orig_unstopped(command, params, **kwargs)
+        if command == "get_arrangement_clips":
+            return {"clips": []}
+        return res
+
+    monkeypatch.setattr(conn_unstopped, "send_command", unstopped_send)
+    with pytest.raises(RuntimeError, match="playhead did not advance") as caught2:
+        audio.record_section(108, 136, wait_seconds=5.0)
+    assert caught2.value.details["recording_recovery"]["cleaned_up"] is False
+    assert len(conn_unstopped.tracks) == 2

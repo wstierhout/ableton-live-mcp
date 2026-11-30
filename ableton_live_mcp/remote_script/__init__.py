@@ -153,6 +153,19 @@ def _fits_receipt(value, byte_limit=65536, node_limit=1024):
 _INFINITY_UNITS = ("db", "dbfs", "dbu", ":1")
 _PAN_CENTER_LABELS = ("c", "center", "centre")
 _PLUGIN_FORMAT_RANK = {"vst3": 0, "vst2": 1, "au": 2}
+_DEVICE_PLUGIN_FORMAT = {
+    "AuPluginDevice": "au",
+    "Vst3PluginDevice": "vst3",
+    "VstPluginDevice": "vst2",
+    "PluginDevice": "vst",
+}
+_URI_PLUGIN_FORMATS = (
+    ("vst3", ("#vst3:", "#vst%203:", "#vst%203/", "vst3/"), ("vst3:",)),
+    ("vst2", ("#vst2:", "#vst:", "#vst%202:", "#vst%20plug"), ("vst2:", "vst:")),
+    ("au", ("#auv2:", "#auv3:", "#au:", "#audiounits:", "#audio%20units:"), ("au:",)),
+)
+_PLAIN_NUM_RE = re.compile(r"\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*")
+_PAN_ZERO_RE = re.compile(r"[+-]?(?:0+(?:\.0*)?|\.0+)\s*%?")
 
 
 def _plugin_format_from_uri(uri):
@@ -160,117 +173,110 @@ def _plugin_format_from_uri(uri):
     if not isinstance(uri, str) or not uri:
         return None
     low = uri.lower()
-    if "#vst3:" in low or low.startswith("vst3:") or "vst3/" in low:
-        return "vst3"
-    if (
-        "#vst2:" in low
-        or "#vst:" in low
-        or "#vst%20" in low
-        or low.startswith("vst2:")
-        or low.startswith("vst:")
-    ):
-        return "vst2"
-    if (
-        "#auv2:" in low
-        or "#auv3:" in low
-        or "#au:" in low
-        or "#audiounits:" in low
-        or "#audio%20units:" in low
-        or low.startswith("au:")
-    ):
-        return "au"
+    for fmt, substrings, prefixes in _URI_PLUGIN_FORMATS:
+        if any(s in low for s in substrings) or low.startswith(prefixes):
+            return fmt
     return None
+
+
+def _plugin_folder_rank(item):
+    fmt = _plugin_format_from_uri(getattr(item, "uri", None))
+    if fmt is None:
+        name = str(getattr(item, "name", "") or "").strip().lower()
+        if "vst3" in name or "vst 3" in name:
+            fmt = "vst3"
+        elif name.startswith("vst"):
+            fmt = "vst2"
+        elif name.startswith(("au", "audio unit")):
+            fmt = "au"
+    return _PLUGIN_FORMAT_RANK.get(fmt, 3)
 
 
 def _plugin_format_from_device(device):
     """Infer plugin format label from a Live Device's class_name, or None."""
-    cls = getattr(device, "class_name", None)
-    if cls == "AuPluginDevice":
-        return "au"
-    if cls == "Vst3PluginDevice":
-        return "vst3"
-    if cls == "VstPluginDevice":
-        return "vst2"
-    if cls == "PluginDevice":
-        return "vst"
-    return None
+    return _DEVICE_PLUGIN_FORMAT.get(getattr(device, "class_name", None))
 
 
 def _display_number(text, pan_unit=None):
     # Live and third-party plug-ins use Unicode minus, infinity, and multiply signs.
-    raw = str(text).strip()
-    norm = raw.replace("\u2212", "-").replace("\u221e", "inf").replace("\u00d7", "x")
+    norm = str(text).strip().replace("\u2212", "-").replace("\u00d7", "x")
     if pan_unit is not None and (
-        norm.casefold() in _PAN_CENTER_LABELS or norm in ("0", "0%", "0.0", "0.0%")
+        norm.casefold() in _PAN_CENTER_LABELS or _PAN_ZERO_RE.fullmatch(norm)
     ):
         return 0.0, pan_unit
-    pan_match = re.fullmatch(r"(\d+(?:\.\d*)?|\.\d+)\s*(%?)\s*([LR])", norm, re.I)
+    pan_match = re.fullmatch(r"([+-]?)\s*(\d+(?:\.\d*)?|\.\d+)\s*(%?)\s*([LR])", norm, re.I)
     if pan_match:
-        value = float(pan_match.group(1))
+        sign, value, pct, side = (
+            pan_match.group(1),
+            float(pan_match.group(2)),
+            pan_match.group(3),
+            pan_match.group(4).upper(),
+        )
+        if (sign == "+" and side == "L") or (sign == "-" and side == "R"):
+            raise ValueError("Use a native number, exact enum label, or display text with units")
         if not math.isfinite(value):
             raise ValueError("Display value must be finite")
-        unit = "pan%" if pan_match.group(2) else "pan"
-        return (-value if pan_match.group(3).upper() == "L" else value), unit
+        return (-value if side == "L" else value), ("pan%" if pct else "pan")
     match = re.fullmatch(
-        r"([+-]?(?:\d+(?:\.\d*)?|\.\d+|inf|oo))\s*([a-zA-Z%°µμ:][a-zA-Z0-9%°µμ/:\s.-]*?)",
+        r"([+-]?(?:\d+(?:\.\d*)?|\.\d+|\u221e|(?:inf|oo)(?=\s|:)))\s*([a-zA-Z%°µμ:][a-zA-Z0-9%°µμ/:\s.-]*?)",
         norm,
         re.I,
     )
     if not match:
         raise ValueError("Use a native number, exact enum label, or display text with units")
     token, raw_unit = match.group(1), match.group(2)
-    unit = re.sub(r"\s+", " ", raw_unit.strip()).lower()
-    unit = re.sub(r"\s*([:/])\s*", r"\1", unit)
-    low_token = token.lower()
-    bare_token = low_token.lstrip("+-")
-    explicit_infinity = bare_token in ("inf", "oo")
-    if explicit_infinity:
-        if unit not in _INFINITY_UNITS:
-            raise ValueError("Display value must be finite, except explicit +/-inf dB or ratio endpoints")
-        value = -math.inf if low_token.startswith("-") else math.inf
-    else:
-        value = float(token)
-        if not math.isfinite(value):
-            raise ValueError("Display value must be finite, except explicit +/-inf dB or ratio endpoints")
+    unit = re.sub(r"\s*([:/])\s*", r"\1", re.sub(r"\s+", " ", raw_unit).lower())
+    low_token = token.lower().replace("\u221e", "inf")
+    explicit_infinity = low_token.lstrip("+-") in ("inf", "oo")
+    value = float(low_token.replace("oo", "inf")) if explicit_infinity else float(token)
     if unit == "khz":
         value, unit = value * 1000.0, "hz"
     elif unit == "s":
         value, unit = value * 1000.0, "ms"
     elif unit in ("us", "\u00b5s", "\u03bcs"):
         value, unit = value / 1000.0, "ms"
+    if not math.isfinite(value) and not (explicit_infinity and unit in _INFINITY_UNITS):
+        raise ValueError("Display value must be finite, except explicit +/-inf dB or ratio endpoints")
     return value, unit
 
 
 def _resolve_continuous_label(param, low, high, requested):
     """Check unique endpoint/midpoint label matches or pan center on a continuous param."""
     needle = requested.strip().casefold()
-    mid = low / 2.0 + high / 2.0
-    probes = [(low, None), (mid, None), (high, None)] if high > low else [(low, None)]
+    probes = (low, low / 2.0 + high / 2.0, high) if high > low else (low,)
     matched = []
-    parsed_ends = {}
-    for idx, (pos, _) in enumerate(probes):
+    end_units = []
+    text_ends = 0
+    for idx, pos in enumerate(probes):
         try:
-            text = str(param.str_for_value(pos))
+            text = str(param.str_for_value(pos)).strip()
         except Exception:
             continue
-        if text.strip().casefold() == needle:
+        if text.casefold() == needle:
             matched.append(pos)
-        if idx in (0, len(probes) - 1):
+        if idx in (0, len(probes) - 1) and text:
             try:
-                parsed_ends[idx] = _display_number(text)
+                end_units.append(_display_number(text)[1])
             except (ValueError, TypeError):
-                pass
+                if not _PLAIN_NUM_RE.fullmatch(text.replace("\u2212", "-")):
+                    text_ends += 1
     if len(matched) == 1:
         return matched[0], None
     if len(matched) > 1:
         raise ValueError("Display label is missing or ambiguous; use a native value")
     # Bipolar pan center ('C' / 'Center') on asymmetric pan ranges where midpoint != C.
-    if needle in _PAN_CENTER_LABELS and len(parsed_ends) == 2:
-        units = {u for _, u in parsed_ends.values()}
-        if len(units) == 1:
-            pan_unit = next(iter(units))
-            if pan_unit in ("pan", "pan%"):
-                return None, pan_unit
+    if (
+        needle in _PAN_CENTER_LABELS
+        and len(end_units) == 2
+        and end_units[0] == end_units[1]
+        and end_units[0] in ("pan", "pan%")
+    ):
+        return None, end_units[0]
+    if text_ends and not end_units:
+        raise ValueError(
+            "Plugin reports this parameter as continuous, so intermediate labels cannot "
+            "be enumerated; send a native number in [min, max] and check returned display"
+        )
     return None, None
 
 
@@ -283,8 +289,7 @@ def _parameter_value(param, requested):
     native_text = None
     if isinstance(requested, str):
         native_text = requested.replace("\u2212", "-")
-        numeric = re.fullmatch(
-            r"\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*", native_text) is not None
+        numeric = _PLAIN_NUM_RE.fullmatch(native_text) is not None
         if param.is_quantized:
             if high - low > 512:
                 # Numeric strings could also be labels; require a real number
@@ -341,44 +346,33 @@ def _parameter_value(param, requested):
     first_idx, last_idx = valid_indices[0], valid_indices[-1]
     if valid_indices != list(range(first_idx, last_idx + 1)) or len(valid_indices) < 2:
         raise ValueError("Display mapping is not monotonic; use a native numeric value")
+    samples = [probe_vals[i][0] for i in valid_indices]
+    sample_raws = [probe_raws[i] for i in valid_indices]
+
     # If an outer boundary is a non-numeric sentinel (e.g. 'Off' at 0.0 or 'Hold' at 1.0),
     # narrow inward up to 8 probes so values close to the numeric edge remain reachable.
-    search_low, search_high = probe_raws[first_idx], probe_raws[last_idx]
-    low_sample, high_sample = probe_vals[first_idx][0], probe_vals[last_idx][0]
-    sentinel_trimmed = False
-    if first_idx > 0:
-        sentinel_trimmed = True
-        bad_pos, good_pos = probe_raws[first_idx - 1], search_low
+    def _narrow_edge(bad_pos, good_pos, good_val):
         for _ in range(8):
             mid = bad_pos / 2.0 + good_pos / 2.0
             parsed = try_displayed(mid)
             if parsed is not None and parsed[1] == unit:
-                good_pos, low_sample = mid, parsed[0]
+                good_pos, good_val = mid, parsed[0]
             else:
                 bad_pos = mid
-        search_low = good_pos
-    if last_idx < 8:
-        sentinel_trimmed = True
-        good_pos, bad_pos = search_high, probe_raws[last_idx + 1]
-        for _ in range(8):
-            mid = good_pos / 2.0 + bad_pos / 2.0
-            parsed = try_displayed(mid)
-            if parsed is not None and parsed[1] == unit:
-                good_pos, high_sample = mid, parsed[0]
-            else:
-                bad_pos = mid
-        search_high = good_pos
+        return good_pos, good_val
 
-    samples = [probe_vals[i][0] for i in valid_indices]
-    if sentinel_trimmed:
-        samples[0] = low_sample
-        samples[-1] = high_sample
-    sample_raws = [probe_raws[i] for i in valid_indices]
-    if sentinel_trimmed:
-        sample_raws[0] = search_low
-        sample_raws[-1] = search_high
+    if first_idx > 0:
+        sample_raws[0], samples[0] = _narrow_edge(probe_raws[first_idx - 1], sample_raws[0], samples[0])
+    if last_idx < 8:
+        sample_raws[-1], samples[-1] = _narrow_edge(probe_raws[last_idx + 1], sample_raws[-1], samples[-1])
 
     ascending = samples[-1] > samples[0]
+    if len(set(samples)) == 1:
+        raise ValueError(
+            f"Display mapping is not monotonic (plugin returns constant "
+            f"{param.str_for_value(sample_raws[0])!r} across probe points); "
+            f"use a native numeric value in [{low}..{high}]"
+        )
     if samples[-1] == samples[0] or any(
         (b < a if ascending else b > a) for a, b in zip(samples, samples[1:])
     ):
@@ -391,14 +385,32 @@ def _parameter_value(param, requested):
         raise ValueError("Neither end of this parameter's range displays that value")
     if not min(samples) <= target <= max(samples):
         raise ValueError("Display value is outside the parameter range; no change made")
+    approx_warn = "display conversion is approximate; check returned display"
+    if first_idx == 0 and target == samples[0]:
+        return sample_raws[0], approx_warn
+    if last_idx == 8 and target == samples[-1]:
+        return sample_raws[-1], approx_warn
+    exact_hits = [raw for val, raw in zip(samples, sample_raws) if val == target]
+    if exact_hits:
+        return (exact_hits[0] + exact_hits[-1]) / 2.0, approx_warn
+    extra_probe = 0
+    try:
+        cur_raw = float(param.value)
+    except (TypeError, ValueError, AttributeError):
+        cur_raw = None
+    if cur_raw is not None and sample_raws[0] <= cur_raw <= sample_raws[-1] and cur_raw not in sample_raws:
+        extra_probe = 1
+        cur_parsed = try_displayed(cur_raw)
+        if cur_parsed is not None and cur_parsed == (target, unit):
+            return cur_raw, approx_warn
     candidates = [
         (abs(val - target), raw)
         for val, raw in zip(samples, sample_raws)
-        if math.isfinite(val) and math.isfinite(target)
+        if math.isfinite(val)
     ]
-    lo, hi = search_low, search_high
+    lo, hi = sample_raws[0], sample_raws[-1]
     lower_display, upper_display = samples[0], samples[-1]
-    for _ in range(32):
+    for _ in range(32 - extra_probe):
         raw = lo / 2.0 + hi / 2.0
         parsed = try_displayed(raw)
         if parsed is None:
@@ -414,10 +426,14 @@ def _parameter_value(param, requested):
             lo, lower_display = raw, display
         else:
             hi, upper_display = raw, display
-    error, raw = min(candidates) if candidates else (math.inf, lo)
+    zeros = [r for err, r in candidates if err == 0.0]
+    if zeros:
+        error, raw = 0.0, (min(zeros) + max(zeros)) / 2.0
+    else:
+        error, raw = min(candidates) if candidates else (math.inf, lo)
     if error > max(abs(target) * 0.005, 0.01):
         raise ValueError("Cannot resolve requested display value reliably; use a native value")
-    return raw, "display conversion is approximate; check returned display"
+    return raw, approx_warn
 
 AUTOMATION_RAMP_STEP = 0.0625
 MAX_AUTOMATION_STEPS = 4096
@@ -909,12 +925,12 @@ class AbletonMCP(ControlSurface):
         "create_return_track": lambda s, p: s._create_return_track(),
         "delete_track": lambda s, p: s._delete_track(s._req(p, "track_index")),
         "duplicate_track": lambda s, p: s._duplicate_track(s._req(p, "track_index")),
-        "set_track_name": lambda s, p: s._set_track_name(s._req(p, "track_index"), s._req(p, "name")),
-        "set_track_color": lambda s, p: s._set_track_color(s._req(p, "track_index"), p.get("color_index", 0)),
-        "set_track_volume": lambda s, p: s._set_track_volume(s._req(p, "track_index"), s._req(p, "volume")),
-        "set_track_pan": lambda s, p: s._set_track_pan(s._req(p, "track_index"), s._req(p, "pan")),
-        "set_track_mute": lambda s, p: s._set_track_mute(s._req(p, "track_index"), p.get("mute", False)),
-        "set_track_solo": lambda s, p: s._set_track_solo(s._req(p, "track_index"), p.get("solo", False)),
+        "set_track_name": lambda s, p: s._set_track_name(s._req(p, "track_index"), s._req(p, "name"), p.get("track_type", "track")),
+        "set_track_color": lambda s, p: s._set_track_color(s._req(p, "track_index"), p.get("color_index", 0), p.get("track_type", "track")),
+        "set_track_volume": lambda s, p: s._set_track_volume(s._req(p, "track_index"), s._req(p, "volume"), p.get("track_type", "track")),
+        "set_track_pan": lambda s, p: s._set_track_pan(s._req(p, "track_index"), s._req(p, "pan"), p.get("track_type", "track")),
+        "set_track_mute": lambda s, p: s._set_track_mute(s._req(p, "track_index"), p.get("mute", False), p.get("track_type", "track")),
+        "set_track_solo": lambda s, p: s._set_track_solo(s._req(p, "track_index"), p.get("solo", False), p.get("track_type", "track")),
         "set_master_volume": lambda s, p: s._set_master_volume(s._req(p, "volume")),
         "set_send": lambda s, p: s._set_send(s._req(p, "track_index"), s._req(p, "send_index"), s._req(p, "value")),
         "create_clip": lambda s, p: s._create_clip(s._req(p, "track_index"), s._req(p, "clip_index"), p.get("length", 4.0)),
@@ -942,9 +958,9 @@ class AbletonMCP(ControlSurface):
         "undo": lambda s, p: s._undo(),
         "redo": lambda s, p: s._redo(),
         "create_locator": lambda s, p: s._create_locator(p.get("name"), p.get("time")),
-        "load_browser_item": lambda s, p: s._load_browser_item(s._req(p, "track_index"), s._req(p, "item_uri")),
-        "load_device_to_return": lambda s, p: s._load_device_to_return(s._req(p, "return_index"), s._req(p, "item_uri")),
-        "load_device_to_master": lambda s, p: s._load_device_to_master(s._req(p, "item_uri")),
+        "load_browser_item": lambda s, p: s._load_browser_item(s._req(p, "track_index"), s._req(p, "item_uri"), **({"device_index": p["device_index"]} if p.get("device_index") is not None else {})),
+        "load_device_to_return": lambda s, p: s._load_device_to_return(s._req(p, "return_index"), s._req(p, "item_uri"), p.get("device_index")),
+        "load_device_to_master": lambda s, p: s._load_device_to_master(s._req(p, "item_uri"), p.get("device_index")),
         "set_device_parameter": lambda s, p: s._set_device_parameter(s._req(p, "track_index"), s._req(p, "device_index"), s._req(p, "parameter"), s._req(p, "value"), track_type=p.get("track_type", "track")),
         "set_return_device_parameter": lambda s, p: s._set_device_parameter(s._req(p, "return_index"), s._req(p, "device_index"), s._req(p, "parameter"), s._req(p, "value"), track_type="return"),
         "set_master_device_parameter": lambda s, p: s._set_device_parameter(0, s._req(p, "device_index"), s._req(p, "parameter"), s._req(p, "value"), track_type="master"),
@@ -997,8 +1013,8 @@ class AbletonMCP(ControlSurface):
         "insert_rack_chain": lambda s, p: s._insert_rack_chain(s._req(p, "track_index"), s._req(p, "device_index"), p.get("chain_index", -1), p.get("name"), p.get("in_note"), p.get("out_note"), p.get("choke_group")),
         "set_plugin_state": lambda s, p: s._set_plugin_state(s._req(p, "track_index"), s._req(p, "device_index"), p.get("preset_index"), p.get("preset_name"), p.get("editor_open"), p.get("track_type", "track")),
         "create_take_lane": lambda s, p: s._create_take_lane(s._req(p, "track_index")),
-        "set_simpler_playback_mode": lambda s, p: s._set_simpler_playback_mode(s._req(p, "track_index"), s._req(p, "device_index"), s._req(p, "mode")),
-        "replace_simpler_sample": lambda s, p: s._replace_simpler_sample(s._req(p, "track_index"), s._req(p, "device_index"), s._req(p, "path")),
+        "set_simpler_playback_mode": lambda s, p: s._set_simpler_playback_mode(s._req(p, "track_index"), s._req(p, "device_index"), s._req(p, "mode"), p.get("chain_index"), p.get("chain_device_index")),
+        "replace_simpler_sample": lambda s, p: s._replace_simpler_sample(s._req(p, "track_index"), s._req(p, "device_index"), s._req(p, "path"), p.get("chain_index"), p.get("chain_device_index")),
         "set_fold_state": lambda s, p: s._set_fold_state(s._req(p, "track_index"), p.get("folded", True)),
         "try_save_project": lambda s, p: s._try_save_project(),
         "set_device_routing": lambda s, p: s._set_device_routing(s._req(p, "track_index"), s._req(p, "device_index"), s._req(p, "field"), s._req(p, "display_name")),
@@ -1175,13 +1191,24 @@ class AbletonMCP(ControlSurface):
             if recording_owner not in identities or any(
                     track.can_be_armed and track.arm and identity != recording_owner
                     for track, identity in zip(tracks, identities)):
-                raise ValueError("Recording ownership changed; global transport was left untouched")
+                raise CommandFailure(
+                    "Recording ownership changed; global transport was left untouched",
+                    {"may_have_applied": False},
+                )
         expected = params.pop("expected_track_id", None)
         if expected is not None:
+            if params.get("track_type", "track") != "track":
+                raise CommandFailure(
+                    "expected_track_id is only supported for regular tracks",
+                    {"may_have_applied": False},
+                )
             identities = self._snapshot_track_ids(list(self._song.tracks))
             index = params.get("track_index")
             if type(index) is not int or not 0 <= index < len(identities) or identities[index] != expected:
-                raise ValueError("Stale track target: refresh the session snapshot before editing")
+                raise CommandFailure(
+                    "Stale track target: refresh the session snapshot before editing",
+                    {"may_have_applied": False},
+                )
         return params
 
     def _later_readback(self, read, matches, requested, timeout=2.0):
@@ -1234,7 +1261,11 @@ class AbletonMCP(ControlSurface):
             "master_track": {
                 "name": "Master",
                 "volume": self._song.master_track.mixer_device.volume.value,
-                "panning": self._song.master_track.mixer_device.panning.value
+                "panning": self._song.master_track.mixer_device.panning.value,
+                "devices": [
+                    {"index": j, "name": d.name, "type": self._get_device_type(d)}
+                    for j, d in enumerate(getattr(self._song.master_track, "devices", ()))
+                ],
             },
             # Transport / playback state - lets clients render a live
             # playhead without polling separately. Each property is read
@@ -1359,10 +1390,9 @@ class AbletonMCP(ControlSurface):
         return result
 
 
-    def _set_track_name(self, track_index, name):
-        """Set the name of a track"""
-        # Set the name
-        track = self._get_track(track_index)
+    def _set_track_name(self, track_index, name, track_type="track"):
+        """Set the name of a track or return track."""
+        track = self._resolve_track(track_index, track_type)
         track.name = name
 
         result = {
@@ -1564,11 +1594,7 @@ class AbletonMCP(ControlSurface):
         self.application().view.show_view("Arranger")
         return {"view": "Arranger"}
 
-    def _set_current_song_time(self, time_val):
-        target = float(time_val)
-        if not math.isfinite(target) or target < 0:
-            raise ValueError("time must be finite and nonnegative")
-        self._song.current_song_time = target
+    def _confirm_song_time(self, target):
         assigned = time.monotonic()
         def matches(state):
             if not self._song.is_playing:
@@ -1577,6 +1603,13 @@ class AbletonMCP(ControlSurface):
             return target - 0.001 <= state["current_song_time"] <= target + elapsed_beats + 0.1
         return self._later_readback(lambda: {"current_song_time": float(self._song.current_song_time)},
                                     matches, {"current_song_time": target})
+
+    def _set_current_song_time(self, time_val):
+        target = float(time_val)
+        if not math.isfinite(target) or target < 0:
+            raise CommandFailure("time must be finite and nonnegative", {"may_have_applied": False})
+        self._song.current_song_time = target
+        return self._confirm_song_time(target)
 
     def _get_arrangement_clips(self, track_index):
         """Return all clips placed in the Arrangement timeline for a track.
@@ -1680,12 +1713,9 @@ class AbletonMCP(ControlSurface):
 
     # ── Browser implementations ───────────────────────────────────────────────
 
-    def _load_browser_item(self, track_index, item_uri):
-        """Load a browser item onto a regular track by its URI"""
-        track = self._get_track(track_index)
-        item = self._load_uri_onto_track(track, item_uri)
-        return {"loaded": True, "item_name": item.name,
-                "track_name": track.name, "uri": item_uri}
+    def _load_browser_item(self, track_index, item_uri, device_index=None):
+        """Load a browser item onto a regular track by its URI, optionally moving it."""
+        return self._load_uri_onto_track(track_index, item_uri, device_index=device_index, track_type="track")
 
     # Substring markers that point a URI at a likely root. If no marker
     # matches we fall back to the default order, so this is purely an
@@ -1822,23 +1852,23 @@ class AbletonMCP(ControlSurface):
         self._song.delete_track(track_index)
         return {"deleted": True, "track_count": len(self._song.tracks)}
 
-    def _set_track_volume(self, track_index, volume):
-        p = self._get_track(track_index).mixer_device.volume
+    def _set_track_volume(self, track_index, volume, track_type="track"):
+        p = self._resolve_track(track_index, track_type).mixer_device.volume
         p.value = max(p.min, min(p.max, float(volume)))
         return {"volume": p.value}
 
-    def _set_track_pan(self, track_index, pan):
-        p = self._get_track(track_index).mixer_device.panning
+    def _set_track_pan(self, track_index, pan, track_type="track"):
+        p = self._resolve_track(track_index, track_type).mixer_device.panning
         p.value = max(p.min, min(p.max, float(pan)))
         return {"panning": p.value}
 
-    def _set_track_mute(self, track_index, mute):
-        track = self._get_track(track_index)
+    def _set_track_mute(self, track_index, mute, track_type="track"):
+        track = self._resolve_track(track_index, track_type)
         track.mute = bool(mute)
         return {"mute": track.mute}
 
-    def _set_track_solo(self, track_index, solo):
-        track = self._get_track(track_index)
+    def _set_track_solo(self, track_index, solo, track_type="track"):
+        track = self._resolve_track(track_index, track_type)
         track.solo = bool(solo)
         return {"solo": track.solo}
 
@@ -1921,6 +1951,7 @@ class AbletonMCP(ControlSurface):
         ]
         include_bounds = len(matched) <= self._DISPLAY_BOUNDS_LIMIT
         params = []
+        static_display_count = 0
         for i, p in matched:
             entry = {"index": i, "name": p.name, "value": p.value,
                      "min": p.min, "max": p.max,
@@ -1931,22 +1962,29 @@ class AbletonMCP(ControlSurface):
                     entry["value_items"] = [str(v) for v in p.value_items]
                 except Exception:
                     pass
-            try:
-                entry["display"] = p.str_for_value(p.value)
-            except Exception:
-                pass
+            display_probes = [("display", p.value)]
             if include_bounds and not p.is_quantized:
+                display_probes.extend([("display_min", p.min), ("display_max", p.max)])
+            for key, raw_val in display_probes:
                 try:
-                    entry["display_min"] = p.str_for_value(p.min)
+                    entry[key] = p.str_for_value(raw_val)
                 except Exception:
                     pass
-                try:
-                    entry["display_max"] = p.str_for_value(p.max)
-                except Exception:
-                    pass
+            if (
+                "display" in entry
+                and "display_min" in entry
+                and "display_max" in entry
+                and p.min != p.max
+                and entry["display_min"] == entry["display_max"] == entry["display"]
+            ):
+                del entry["display_min"]
+                del entry["display_max"]
+                static_display_count += 1
             params.append(entry)
         result = {"device": device.name, "parameter_count": len(params),
                   "total_parameter_count": len(all_params), "parameters": params}
+        if not include_bounds:
+            result["display_bounds_omitted"] = True
         class_name = getattr(device, "class_name", None)
         if class_name:
             result["class_name"] = class_name
@@ -1959,6 +1997,27 @@ class AbletonMCP(ControlSurface):
                     "Configure mode (click Configure on the plugin device header and touch "
                     "controls) to expose parameters to the Live API."
                 )
+            elif static_display_count > 0:
+                result["hint"] = (
+                    "This plugin returns a constant str_for_value() across probe points; "
+                    "pass native numeric values (min..max) to set_device_parameter."
+                )
+            elif plugin_format == "au" and include_bounds and not needle:
+                cont = [
+                    p for p in params
+                    if not p["is_quantized"]
+                    and "display" in p
+                    and "display_min" in p
+                    and "display_max" in p
+                ]
+                if len(cont) >= 2 and all(
+                    _PLAIN_NUM_RE.fullmatch(str(p[k]).replace("\u2212", "-"))
+                    for p in cont for k in ("display", "display_min", "display_max")
+                ):
+                    result["hint"] = (
+                        "Audio Unit reports unitless normalized values; VST3 (if installed) "
+                        "typically exposes formatted units."
+                    )
         if chain_index is not None:
             result["chain_index"] = chain_index
             result["chain_device_index"] = chain_device_index
@@ -2081,7 +2140,8 @@ class AbletonMCP(ControlSurface):
     # -- track creation --
     def _create_return_track(self):
         self._song.create_return_track()
-        return {"return_track_count": len(self._song.return_tracks)}
+        count = len(self._song.return_tracks)
+        return {"index": count - 1, "return_track_count": count}
 
     def _create_audio_track(self, index):
         self._song.create_audio_track(index)
@@ -2090,8 +2150,23 @@ class AbletonMCP(ControlSurface):
                 "id": self._snapshot_track_ids(list(self._song.tracks))[new_index]}
 
     def _get_return_tracks(self):
-        return {"return_tracks": [{"index": i, "name": t.name}
-                                  for i, t in enumerate(self._song.return_tracks)]}
+        return {
+            "return_tracks": [
+                {
+                    "index": i,
+                    "name": t.name,
+                    "volume": t.mixer_device.volume.value,
+                    "panning": t.mixer_device.panning.value,
+                    "mute": bool(t.mute),
+                    "solo": bool(t.solo),
+                    "devices": [
+                        {"index": j, "name": d.name, "type": self._get_device_type(d)}
+                        for j, d in enumerate(getattr(t, "devices", ()))
+                    ],
+                }
+                for i, t in enumerate(self._song.return_tracks)
+            ]
+        }
 
     # -- automation (clip envelopes) --
     def _resolve_parameter(self, device, parameter):
@@ -2102,6 +2177,11 @@ class AbletonMCP(ControlSurface):
         for p in device.parameters:
             if p.name == parameter:
                 return p
+        if isinstance(parameter, str) and parameter and all("0" <= c <= "9" for c in parameter):
+            idx = int(parameter)
+            if idx >= len(device.parameters):
+                raise IndexError("Parameter index out of range")
+            return device.parameters[idx]
         needle = str(parameter).strip().lower()
         names = [p.name for p in device.parameters]
         matches = []
@@ -2327,7 +2407,6 @@ class AbletonMCP(ControlSurface):
         prev = {
             "loop_start": self._safe_song_property("loop_start", float, None),
             "loop_length": self._safe_song_property("loop_length", float, None),
-            "loop": self._safe_song_property("loop", bool, None),
         }
         # Shrink loop_length before moving loop_start forward so intermediate
         # loop_start + loop_length never exceeds song_length; conversely move
@@ -2410,29 +2489,98 @@ class AbletonMCP(ControlSurface):
         device.parameters[0].value = 1.0 if enabled else 0.0
         return {"device": device.name, "enabled": bool(enabled)}
 
-    def _load_uri_onto_track(self, track, item_uri):
-        """Select a track and load a browser item onto it by URI (shared helper)."""
+    def _load_uri_onto_track(self, track_index, item_uri, device_index=None, track_type="track"):
+        """Select a track, load a browser item by URI, and optionally position it."""
+        track = self._resolve_track(track_index, track_type)
         app = self.application()
         item = self._find_browser_item_by_uri(app.browser, item_uri)
         if not item:
-            raise ValueError(f"Browser item with URI '{item_uri}' not found")
+            raise CommandFailure(
+                f"Browser item with URI '{item_uri}' not found", {"may_have_applied": False}
+            )
         if not item.is_loadable:
-            raise ValueError("Browser item is not loadable: " + item_uri)
+            raise CommandFailure(
+                "Browser item is not loadable: " + item_uri, {"may_have_applied": False}
+            )
+        before_devices = list(getattr(track, "devices", ()))
+        if device_index is not None:
+            if type(device_index) is not int or device_index < -1:
+                raise CommandFailure(
+                    "device_index must be -1 or a non-negative integer",
+                    {"may_have_applied": False},
+                )
+            if not callable(getattr(self._song, "move_device", None)):
+                raise CommandFailure(
+                    "load_browser_item with device_index requires Ableton Live 12.3+ runtime API support",
+                    {"may_have_applied": False},
+                )
+            if device_index != -1 and device_index > len(before_devices):
+                raise CommandFailure(
+                    f"device_index {device_index} out of range (-1 or 0..{len(before_devices)})",
+                    {"may_have_applied": False},
+                )
         self._song.view.selected_track = track
         try:
             app.browser.load_item(item)
         except Exception:
             getattr(self, "_uri_cache", {}).pop(item_uri, None)
             raise
-        return item
+        after_devices = list(getattr(track, "devices", ()))
+        remaining = list(before_devices)
+        added = []
+        for i, dev in enumerate(after_devices):
+            matched_pos = None
+            for j, old in enumerate(remaining):
+                try:
+                    if dev == old:
+                        matched_pos = j
+                        break
+                except (RuntimeError, ReferenceError):
+                    continue
+            if matched_pos is not None:
+                remaining.pop(matched_pos)
+            else:
+                added.append(i)
+        loaded_index = added[0] if len(added) == 1 else None
+        if device_index is not None:
+            if loaded_index is None:
+                raise CommandFailure(
+                    f"Loaded '{item.name}', but no single newly added device was found to move to index {device_index}",
+                    {"may_have_applied": True, "loaded": True, "item_name": item.name},
+                )
+            dest = len(after_devices) - 1 if device_index == -1 else min(device_index, len(after_devices) - 1)
+            if loaded_index != dest:
+                try:
+                    moved = self._move_device(
+                        track_index, loaded_index, track_index, dest,
+                        src_track_type=track_type, dst_track_type=track_type,
+                    )
+                    loaded_index = moved["new_index"]
+                except Exception as exc:
+                    raise CommandFailure(
+                        f"Loaded '{item.name}' at index {loaded_index}, but moving to index {device_index} failed: {exc}",
+                        {
+                            "may_have_applied": True,
+                            "loaded": True,
+                            "item_name": item.name,
+                            "device_index": loaded_index,
+                        },
+                    )
+        if track_type == "return":
+            result = {"loaded": True, "item_name": item.name, "return": track_index}
+        elif track_type == "master":
+            result = {"loaded": True, "item_name": item.name, "track": "master"}
+        else:
+            result = {"loaded": True, "item_name": item.name, "track_name": track.name, "uri": item_uri}
+        if loaded_index is not None:
+            result["device_index"] = loaded_index
+        return result
 
-    def _load_device_to_return(self, return_index, item_uri):
-        item = self._load_uri_onto_track(self._resolve_track(return_index, "return"), item_uri)
-        return {"loaded": True, "item_name": item.name, "return": return_index}
+    def _load_device_to_return(self, return_index, item_uri, device_index=None):
+        return self._load_uri_onto_track(return_index, item_uri, device_index=device_index, track_type="return")
 
-    def _load_device_to_master(self, item_uri):
-        item = self._load_uri_onto_track(self._song.master_track, item_uri)
-        return {"loaded": True, "item_name": item.name, "track": "master"}
+    def _load_device_to_master(self, item_uri, device_index=None):
+        return self._load_uri_onto_track(0, item_uri, device_index=device_index, track_type="master")
 
     # -- note-level editing --
     def _edit_notes(self, track_index, clip_index, add, remove):
@@ -2492,9 +2640,9 @@ class AbletonMCP(ControlSurface):
             raise ValueError("color_index must be 0-69 (Live's 70-color palette)")
         return ci
 
-    def _set_track_color(self, track_index, color_index):
+    def _set_track_color(self, track_index, color_index, track_type="track"):
         ci = self._validate_color(color_index)
-        self._get_track(track_index).color_index = ci
+        self._resolve_track(track_index, track_type).color_index = ci
         return {"color_index": ci}
 
     def _set_clip_color(self, track_index, clip_index, color_index):
@@ -2504,8 +2652,18 @@ class AbletonMCP(ControlSurface):
 
     def _duplicate_track(self, track_index):
         self._get_track(track_index)
+        before_ids = set(self._snapshot_track_ids(list(self._song.tracks)))
         self._song.duplicate_track(track_index)
-        return {"track_count": len(self._song.tracks)}
+        tracks = list(self._song.tracks)
+        after_ids = self._snapshot_track_ids(tracks)
+        result = {"track_count": len(tracks)}
+        added = [i for i, tid in enumerate(after_ids) if tid not in before_ids]
+        if added:
+            new_idx = added[0]
+            result["index"] = new_idx
+            result["name"] = getattr(tracks[new_idx], "name", None)
+            result["id"] = after_ids[new_idx]
+        return result
 
     # MCP tool names that differ from wire command names - batch accepts both.
     _BATCH_ALIASES = {
@@ -2534,12 +2692,14 @@ class AbletonMCP(ControlSurface):
         strings = {"name", "item_uri", "path", "field", "display_name", "scale_name", "op", "grid",
                    "expected_track_id", "device_name", "preset_name", "track_type", "src_track_type", "dst_track_type"}
         nullable = {"groove_index", "root_note", "scale_name", "record_length",
-                    "rack_index", "chain_index", "in_note", "out_note", "choke_group",
-                    "preset_index", "preset_name", "editor_open"}
+                    "rack_index", "chain_index", "chain_device_index", "in_note", "out_note",
+                    "choke_group", "preset_index", "preset_name", "editor_open"}
         if ctype == "rack_variation":
             nullable.add("index")
         if ctype == "insert_rack_chain":
             nullable.add("name")
+        if ctype in ("load_browser_item", "load_device_to_return", "load_device_to_master"):
+            nullable.add("device_index")
         for key, value in params.items():
             if value is None:
                 if key in nullable:
@@ -2548,7 +2708,7 @@ class AbletonMCP(ControlSurface):
             if key.endswith("_index") or key in ("index", "src_track", "src_scene", "dst_track", "dst_scene"):
                 allow_append = (
                     key == "index"
-                    or (ctype == "insert_device" and key == "device_index")
+                    or (ctype in ("insert_device", "load_browser_item", "load_device_to_return", "load_device_to_master") and key == "device_index")
                     or (ctype == "move_device" and key == "dst_device_index")
                     or (ctype == "insert_rack_chain" and key == "chain_index")
                 )
@@ -2563,6 +2723,19 @@ class AbletonMCP(ControlSurface):
                 raise ValueError(key + " must be a non-empty string")
             if key in ("track_type", "src_track_type", "dst_track_type") and value not in ("track", "return", "master"):
                 raise ValueError(key + " must be 'track', 'return', or 'master'")
+            if (
+                key == "track_type"
+                and value == "master"
+                and ctype in (
+                    "set_track_name",
+                    "set_track_color",
+                    "set_track_volume",
+                    "set_track_pan",
+                    "set_track_mute",
+                    "set_track_solo",
+                )
+            ):
+                raise ValueError(ctype + " does not support track_type='master'")
             if key == "parameter" and not (isinstance(value, str) or type(value) is int and value >= 0):
                 raise ValueError("parameter must be a name or nonnegative integer")
             if key in numeric or (key == "value" and not isinstance(value, str)):
@@ -2668,8 +2841,16 @@ class AbletonMCP(ControlSurface):
             raise ValueError("Unsupported routing field")
         if ctype == "set_device_routing" and params.get("field") not in ("input_routing_type", "input_routing_channel"):
             raise ValueError("Device routing supports input fields only")
-        if ctype == "set_simpler_playback_mode" and params.get("mode") not in (0, 1, 2):
+        if "expected_track_id" in params and params.get("track_type", "track") != "track":
+            raise ValueError("expected_track_id is only supported for regular tracks")
+        if ctype == "set_simpler_playback_mode" and (
+            type(params.get("mode")) is not int or params.get("mode") not in (0, 1, 2)
+        ):
             raise ValueError("Simpler mode must be 0, 1 or 2")
+        if ctype in ("get_device_parameters", "set_simpler_playback_mode", "replace_simpler_sample") and (
+            (params.get("chain_index") is None) != (params.get("chain_device_index") is None)
+        ):
+            raise ValueError("Pass both chain_index and chain_device_index to target a chain device")
         if ctype == "insert_device" and (params.get("rack_index") is None) != (params.get("chain_index") is None):
             raise ValueError("Provide both rack_index and chain_index when inserting into a rack chain")
         if ctype == "set_plugin_state":
@@ -2718,16 +2899,18 @@ class AbletonMCP(ControlSurface):
             target = mutations[0]["params"]
             try:
                 if mtype == "set_track_name":
-                    undo_track = self._get_track(target["track_index"])
+                    undo_track = self._resolve_track(target["track_index"], target.get("track_type", "track"))
                     def undo_probe():
                         return undo_track.name
                 else:
                     if mtype == "set_track_pan":
-                        parameter = self._get_track(target["track_index"]).mixer_device.panning
+                        parameter = self._resolve_track(target["track_index"], target.get("track_type", "track")).mixer_device.panning
                         if getattr(parameter, "automation_state", None) != 0:
                             raise ValueError("Strict Undo pan edits require inactive automation")
                     else:
-                        device = self._get_device(target["track_index"], target["device_index"])
+                        device = self._get_device(
+                            target["track_index"], target["device_index"], target.get("track_type", "track")
+                        )
                         parameter = self._resolve_parameter(device, target["parameter"])
                         if (getattr(device, "class_name", None) != "StereoGain"
                                 or parameter.name not in ("Gain", "Output")
@@ -2771,8 +2954,14 @@ class AbletonMCP(ControlSurface):
                                     "completed_count": len(results), "completed_results": results,
                                     "undo": undo_info,
                                     "may_have_applied": bool(results) or details.get("may_have_applied", True)})
+                    if results:
+                        suffix = "Completed edits were not rolled back."
+                    elif details["may_have_applied"]:
+                        suffix = "The failing step may have partially applied."
+                    else:
+                        suffix = "No edits were applied."
                     failure = CommandFailure(
-                        f"Batch failed at step {index + 1} of {len(commands)}: {exc}. Completed edits were not rolled back.", details)
+                        f"Batch failed at step {index + 1} of {len(commands)}: {exc}. {suffix}", details)
                     raise failure
         finally:
             self._batch_call = previous_batch_call
@@ -2827,6 +3016,29 @@ class AbletonMCP(ControlSurface):
         cached_visited = 0
         fresh_visited = [0]
 
+        def _append_match(name, uri, is_device, rname):
+            entry = {"name": name, "uri": uri, "is_device": is_device}
+            if rname == "plugins":
+                fmt = _plugin_format_from_uri(uri)
+                if fmt is not None:
+                    entry["format"] = fmt
+            matches.append(entry)
+
+        def _report(cached):
+            ordered = list(matches)
+            plugin_slots = [i for i, m in enumerate(ordered) if "format" in m]
+            if len(plugin_slots) > 1:
+                ranked = sorted(
+                    (ordered[i] for i in plugin_slots),
+                    key=lambda m: _PLUGIN_FORMAT_RANK[m["format"]],
+                )
+                for slot, item in zip(plugin_slots, ranked):
+                    ordered[slot] = item
+            return {"query": query, "match_count": len(ordered), "matches": ordered,
+                    "visited": cached_visited + fresh_visited[0], "partial": bool(reasons),
+                    "limit_reasons": sorted(reasons), "requested_max_results": requested_limit,
+                    "max_results": max_results, "cached": cached}
+
         for root_name, root, entry in cached_roots:
             stale = False
             root_matches = []
@@ -2853,34 +3065,13 @@ class AbletonMCP(ControlSurface):
             for name, uri, is_device, item in root_matches:
                 if item is not None:
                     self._cache_browser_item(item)
-                match = {"name": name, "uri": uri, "is_device": is_device}
-                fmt = _plugin_format_from_uri(uri)
-                if fmt is not None:
-                    match["format"] = fmt
-                matches.append(match)
+                _append_match(name, uri, is_device, root_name)
             if hit_limit:
                 reasons.add("result_limit")
                 break
 
-        def _rank_plugin_matches(items):
-            plugin_slots = [i for i, m in enumerate(items) if "format" in m]
-            if len(plugin_slots) <= 1:
-                return items
-            ranked = sorted(
-                (items[i] for i in plugin_slots),
-                key=lambda m: _PLUGIN_FORMAT_RANK.get(m.get("format"), 3),
-            )
-            ordered = list(items)
-            for slot, entry in zip(plugin_slots, ranked):
-                ordered[slot] = entry
-            return ordered
-
         if not uncached_roots or "result_limit" in reasons:
-            ordered = _rank_plugin_matches(matches)
-            return {"query": query, "match_count": len(ordered), "matches": ordered,
-                    "visited": cached_visited, "partial": bool(reasons),
-                    "limit_reasons": sorted(reasons), "requested_max_results": requested_limit,
-                    "max_results": max_results, "cached": True}
+            return _report(True)
 
         # Each uncached root gets one traversal step at a time; a large Sounds
         # tree cannot consume every tick before Audio Effects gets a chance.
@@ -2899,13 +3090,6 @@ class AbletonMCP(ControlSurface):
             deadline = time.monotonic() + self._SCAN_TOTAL_SECONDS
             def on_disconnect():
                 finish(error=ConnectionError("AbletonMCP disconnected"))
-
-            def report():
-                ordered = _rank_plugin_matches(matches)
-                return {"query": query, "match_count": len(ordered), "matches": ordered,
-                        "visited": cached_visited + fresh_visited[0], "partial": bool(reasons),
-                        "limit_reasons": sorted(reasons), "requested_max_results": requested_limit,
-                        "max_results": max_results, "cached": False}
 
             def tick():
                 tick_end = time.monotonic() + self._SCAN_TICK_SECONDS
@@ -2944,20 +3128,21 @@ class AbletonMCP(ControlSurface):
                                         (child_lower, child_name, child_uri, child_is_device, child)
                                     )
                                     if query_lower in child_lower:
-                                        cached_uri = self._cache_browser_item(child)
-                                        match = {"name": child_name,
-                                                 "uri": cached_uri,
-                                                 "is_device": child_is_device}
-                                        fmt = _plugin_format_from_uri(cached_uri)
-                                        if fmt is not None:
-                                            match["format"] = fmt
-                                        matches.append(match)
+                                        _append_match(
+                                            child_name,
+                                            self._cache_browser_item(child),
+                                            child_is_device,
+                                            root_name,
+                                        )
                                 if depth < 0 or child.is_folder:
                                     if depth >= 8:
                                         st["clean"] = False
                                         reasons.add("depth_limit")
                                     else:
-                                        stack.append((iter(child.children), depth + 1))
+                                        children = child.children
+                                        if root_name == "plugins" and depth < 0:
+                                            children = sorted(children, key=_plugin_folder_rank)
+                                        stack.append((iter(children), depth + 1))
                             except Exception:
                                 st["clean"] = False
                                 reasons.add("unreadable_item")
@@ -2981,7 +3166,7 @@ class AbletonMCP(ControlSurface):
                     if active and time.monotonic() >= deadline:
                         reasons.add("scan_budget")
                     if not active or "scan_budget" in reasons or "result_limit" in reasons:
-                        finish(result=report())
+                        finish(result=_report(False))
                     else:
                         self._schedule_main(tick, on_disconnect=on_disconnect)
                 except Exception as exc:
@@ -3214,15 +3399,27 @@ class AbletonMCP(ControlSurface):
         return {"swing_amount": self._song.swing_amount}
 
     def _jump_by(self, beats):
-        self._song.jump_by(float(beats))
-        return {"current_song_time": self._song.current_song_time}
+        delta = float(beats)
+        if not math.isfinite(delta):
+            raise CommandFailure("beats must be a finite number", {"may_have_applied": False})
+        target = max(0.0, float(self._song.current_song_time) + delta)
+        self._song.jump_by(delta)
+        return self._confirm_song_time(target)
 
     def _jump_to_cue(self, direction):
+        before = float(self._song.current_song_time)
+        cue_times = sorted(float(c.time) for c in getattr(self._song, "cue_points", ()))
         if int(direction) < 0:
+            prev_cues = [t for t in cue_times if t < before - 1e-6]
             self._song.jump_to_prev_cue()
+            target = prev_cues[-1] if prev_cues else None
         else:
+            next_cues = [t for t in cue_times if t > before + 1e-6]
             self._song.jump_to_next_cue()
-        return {"current_song_time": self._song.current_song_time}
+            target = next_cues[0] if next_cues else None
+        if target is not None:
+            return self._confirm_song_time(target)
+        return {"current_song_time": float(self._song.current_song_time)}
 
     def _set_ableton_link(self, enabled):
         self._song.is_ableton_link_enabled = bool(enabled)
@@ -3392,20 +3589,52 @@ class AbletonMCP(ControlSurface):
             "tracks": tracks,
         }
 
-    def _set_simpler_playback_mode(self, track_index, device_index, mode):
-        device = self._get_device(track_index, device_index)
+    def _resolve_simpler_device(self, track_index, device_index, chain_index=None, chain_device_index=None):
+        if (chain_index is None) != (chain_device_index is None):
+            raise CommandFailure(
+                "Pass both chain_index and chain_device_index to target a chain device",
+                {"may_have_applied": False},
+            )
+        try:
+            if chain_index is not None:
+                return self._get_chain_device(track_index, device_index, chain_index, chain_device_index)
+            return self._get_device(track_index, device_index)
+        except Exception as exc:
+            raise CommandFailure(str(exc), {"may_have_applied": False})
+
+    def _set_simpler_playback_mode(self, track_index, device_index, mode,
+                                   chain_index=None, chain_device_index=None):
+        device = self._resolve_simpler_device(track_index, device_index, chain_index, chain_device_index)
         if not hasattr(device, "playback_mode"):
-            raise Exception(f"Device {device_index} on track {track_index} is not a Simpler")
+            raise CommandFailure(f"'{device.name}' is not a Simpler device", {"may_have_applied": False})
         device.playback_mode = int(mode)
         return {"device": device.name, "playback_mode": device.playback_mode}
 
-    def _replace_simpler_sample(self, track_index, device_index, path):
-        device = self._get_device(track_index, device_index)
+    def _replace_simpler_sample(self, track_index, device_index, path,
+                                chain_index=None, chain_device_index=None):
+        device = self._resolve_simpler_device(track_index, device_index, chain_index, chain_device_index)
+        has_replace = callable(getattr(device, "replace_sample", None))
+        is_simpler = (
+            has_replace
+            or hasattr(device, "playback_mode")
+            or getattr(device, "class_name", None) == "OriginalSimpler"
+        )
+        if not is_simpler:
+            raise CommandFailure(
+                f"'{device.name}' is not a Simpler device",
+                {"may_have_applied": False},
+            )
         version = tuple(int(part) for part in self._live_version().split(".")[:2])
-        if version < (12, 4) or not callable(getattr(device, "replace_sample", None)):
-            raise ValueError("Sample replacement requires Live 12.4+ and a Simpler exposing replace_sample")
+        if version < (12, 4) or not has_replace:
+            raise CommandFailure(
+                "Sample replacement requires Live 12.4+ and a Simpler exposing replace_sample",
+                {"may_have_applied": False},
+            )
         if not isinstance(path, str) or not os.path.isabs(path) or not os.path.isfile(path):
-            raise ValueError("Provide an absolute path to an existing local audio file")
+            raise CommandFailure(
+                "Provide an absolute path to an existing local audio file",
+                {"may_have_applied": False},
+            )
         device.replace_sample(path)
         sample = getattr(device, "sample", None)
         return {"device": device.name, "requested_path": path,
@@ -3580,8 +3809,12 @@ class AbletonMCP(ControlSurface):
                 "signature_denominator": getattr(clip, "signature_denominator", None)}
         if clip.is_audio_clip:
             info.update({"file_path": getattr(clip, "file_path", None),
+                         "gain": getattr(clip, "gain", None),
                          "gain_display": getattr(clip, "gain_display_string", None),
+                         "pitch_coarse": getattr(clip, "pitch_coarse", None),
+                         "pitch_fine": getattr(clip, "pitch_fine", None),
                          "warping": clip.warping,
+                         "warp_mode": getattr(clip, "warp_mode", None),
                          "warp_markers": [{"beat_time": w.beat_time, "sample_time": w.sample_time}
                                           for w in getattr(clip, "warp_markers", [])]})
         return info
@@ -3657,11 +3890,19 @@ class AbletonMCP(ControlSurface):
         return {"rack": device.name, "pads": pads}
 
     def _set_drum_pad(self, track_index, device_index, note, params):
-        device = self._get_device(track_index, device_index)
+        try:
+            device = self._get_device(track_index, device_index)
+        except Exception as exc:
+            raise CommandFailure(str(exc), {"may_have_applied": False})
         if not getattr(device, "can_have_drum_pads", False):
-            raise Exception(f"'{device.name}' is not a drum rack")
+            raise CommandFailure(f"'{device.name}' is not a drum rack", {"may_have_applied": False})
         for pad in device.drum_pads:
             if pad.note == int(note):
+                if "name" in params and not getattr(pad, "chains", None):
+                    raise CommandFailure(
+                        f"Drum pad at note {note} has no chain to rename",
+                        {"may_have_applied": False},
+                    )
                 applied = {}
                 if "mute" in params:
                     pad.mute = bool(params["mute"])
@@ -3670,10 +3911,11 @@ class AbletonMCP(ControlSurface):
                     pad.solo = bool(params["solo"])
                     applied["solo"] = pad.solo
                 if "name" in params:
-                    pad.name = params["name"]
-                    applied["name"] = pad.name
+                    # Live's DrumPad.name is read-only and mirrors its first chain's name.
+                    pad.chains[0].name = str(params["name"])
+                    applied["name"] = pad.chains[0].name
                 return applied
-        raise Exception(f"No drum pad at note {note}")
+        raise CommandFailure(f"No drum pad at note {note}", {"may_have_applied": False})
 
     def _rack_variation(self, track_index, device_index, action, index=None):
         rack = self._get_device(track_index, device_index)
@@ -3720,14 +3962,25 @@ class AbletonMCP(ControlSurface):
         existing_len = len(container.devices)
         if idx < -1 or idx > existing_len:
             raise IndexError(f"device_index {idx} out of range (-1 or 0..{existing_len})")
-        if idx == -1:
-            try:
-                inserted = inserter(name)
-            except TypeError:
-                # Some Live bindings always require the 2-argument (name, index) form.
-                inserted = inserter(name, existing_len)
-        else:
-            inserted = inserter(name, idx)
+        try:
+            if idx == -1:
+                try:
+                    inserted = inserter(name)
+                except TypeError:
+                    # Some Live bindings always require the 2-argument (name, index) form.
+                    inserted = inserter(name, existing_len)
+            else:
+                inserted = inserter(name, idx)
+        except Exception as exc:
+            if len(container.devices) == existing_len:
+                hint = (
+                    " Use search_browser to find exact Live 12 device names "
+                    "(some devices were renamed, e.g. 'Auto Pan-Tremolo')."
+                    if "not found" in str(exc).lower()
+                    else ""
+                )
+                raise CommandFailure(str(exc) + hint, {"may_have_applied": False})
+            raise
         devices = list(container.devices)
         if inserted is not None and inserted in devices:
             final_index = devices.index(inserted)
@@ -3857,7 +4110,7 @@ class AbletonMCP(ControlSurface):
             if isinstance(selected, int) and 0 <= selected < len(raw_presets)
             else None
         )
-        return {
+        result = {
             "device": device.name,
             "class_name": getattr(device, "class_name", None),
             "plugin_format": _plugin_format_from_device(device),
@@ -3869,6 +4122,12 @@ class AbletonMCP(ControlSurface):
             "presets": presets,
             "editor_open": bool(device.is_editor_open) if has_editor else None,
         }
+        if len(raw_presets) <= 1:
+            result["hint"] = (
+                "Live sees 0-1 host presets; many third-party plugins manage presets "
+                "inside their own UI window."
+            )
+        return result
 
     def _set_plugin_state(self, track_index, device_index, preset_index=None,
                           preset_name=None, editor_open=None, track_type="track"):
@@ -3928,15 +4187,19 @@ class AbletonMCP(ControlSurface):
 
     def _get_device_type(self, device):
         """Use Live's enum while preserving the rack categories clients know."""
-        import Live
-        if device.can_have_drum_pads:
+        if getattr(device, "can_have_drum_pads", False):
             return "drum_machine"
-        if device.can_have_chains:
+        if getattr(device, "can_have_chains", False):
             return "rack"
-        device_type = Live.Device.DeviceType
-        return {device_type.instrument: "instrument",
-                device_type.audio_effect: "audio_effect",
-                device_type.midi_effect: "midi_effect"}.get(device.type, "unknown")
+        raw_type = getattr(device, "type", None)
+        try:
+            import Live
+            device_type = Live.Device.DeviceType
+            return {device_type.instrument: "instrument",
+                    device_type.audio_effect: "audio_effect",
+                    device_type.midi_effect: "midi_effect"}.get(raw_type, "unknown")
+        except ImportError:
+            return {1: "instrument", 2: "audio_effect", 4: "midi_effect"}.get(raw_type, "unknown")
 
     _BROWSER_ROOTS = ("instruments", "sounds", "drums", "audio_effects", "midi_effects",
                       "plugins", "max_for_live", "user_library", "packs", "samples",

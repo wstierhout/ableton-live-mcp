@@ -244,38 +244,199 @@ def test_search_browser_tags_plugin_formats_and_ranks_vst3_before_au(library, br
         [
             item(
                 "AUv2",
-                [item("Ghz Vulf Compressor 3", uri="query:Plugins#AUv2:Goodhertz:Vulf")],
+                [item("TapeComp 3", uri="query:Plugins#AUv2:VendorA:TapeComp")],
             ),
             item(
                 "VST2",
-                [item("Ghz Vulf Compressor 3", uri="query:Plugins#VST:Goodhertz:Vulf")],
+                [item("TapeComp 3", uri="query:Plugins#VST:VendorA:TapeComp")],
             ),
             item(
                 "VST3",
-                [item("Ghz Vulf Compressor 3", uri="query:Plugins#VST3:Goodhertz:Vulf")],
+                [item("TapeComp 3", uri="query:Plugins#VST3:VendorA:TapeComp")],
             ),
         ],
     )
-    # Cold search ranks VST3 -> VST2 -> AU and attaches format tags.
-    cold = bridge.dispatch(
-        {"type": "search_browser", "params": {"query": "Vulf", "category": "plugins"}}
+    # Cold search with max_results=1 still visits VST3 before AUv2!
+    cold_one = bridge.dispatch(
+        {
+            "type": "search_browser",
+            "params": {"query": "TapeComp", "category": "plugins", "max_results": 1},
+        }
     )["result"]
-    assert [m["format"] for m in cold["matches"]] == ["vst3", "vst2", "au"]
+    assert cold_one["cached"] is False and cold_one["matches"][0]["format"] == "vst3"
+
+    # Full cold search ranks VST3 -> VST2 -> AU and handles '#VST%203:' URIs.
+    library.plugins.children[2].children.append(
+        item("TapeComp Space", uri="query:Plugins#VST%203:VendorA:TapeCompSpace")
+    )
+    cold = bridge.dispatch(
+        {
+            "type": "search_browser",
+            "params": {"query": "TapeComp", "category": "plugins", "refresh": True},
+        }
+    )["result"]
+    assert [m["format"] for m in cold["matches"]] == ["vst3", "vst3", "vst2", "au"]
     # Cached search preserves VST3-first even when max_results=1.
     cached_one = bridge.dispatch(
         {
             "type": "search_browser",
-            "params": {"query": "Vulf", "category": "plugins", "max_results": 1},
+            "params": {"query": "TapeComp", "category": "plugins", "max_results": 1},
         }
     )["result"]
     assert cached_one["cached"] is True
     assert cached_one["matches"][0]["format"] == "vst3"
 
-    # Mixed search across native roots + plugins keeps native positions intact.
-    library.drums = item("Drums", [item("Vulf Drum Kit", uri="query:Drums#Vulf")])
+    # Mixed search across native roots + plugins keeps native positions intact and
+    # never tags non-plugin paths containing 'VST3/' as plugins.
+    library.drums = item("Drums", [item("TapeComp Drum Kit", uri="file:///Samples/VST3/Kit.wav")])
     mixed = bridge.dispatch(
-        {"type": "search_browser", "params": {"query": "Vulf", "refresh": True}}
+        {"type": "search_browser", "params": {"query": "TapeComp", "refresh": True}}
     )["result"]
-    assert mixed["matches"][0]["uri"] == "query:Drums#Vulf"
+    assert mixed["matches"][0]["uri"] == "file:///Samples/VST3/Kit.wav"
     assert "format" not in mixed["matches"][0]
-    assert [m["format"] for m in mixed["matches"][1:]] == ["vst3", "vst2", "au"]
+    assert [m["format"] for m in mixed["matches"][1:]] == ["vst3", "vst3", "vst2", "au"]
+
+
+def test_load_browser_item_positions_loaded_device_and_preflights(library, bridge):
+    class FakeDev:
+        def __init__(self, name):
+            self.name = name
+
+    eq, lim = FakeDev("EQ Eight"), FakeDev("Limiter")
+    ret_rev = FakeDev("Reverb")
+    master_lim = FakeDev("MasterLim")
+    track = S(name="Keys", devices=[eq, lim])
+    ret = S(name="A-Verb", devices=[ret_rev])
+    master = S(name="Master", devices=[master_lim])
+    bridge._song.tracks = [track]
+    bridge._song.return_tracks = [ret]
+    bridge._song.master_track = master
+
+    loaded_calls = []
+
+    def load_item(browser_item):
+        loaded_calls.append(browser_item.uri)
+        if browser_item.uri == "clip:none":
+            return
+        bridge._song.view.selected_track.devices.append(FakeDev(browser_item.name))
+
+    def move_device(device, dst_track, target_idx):
+        src_track = next(t for t in (track, ret, master) if device in t.devices)
+        old_idx = src_track.devices.index(device)
+        src_track.devices.remove(device)
+        insert_at = (
+            target_idx - 1 if (src_track is dst_track and target_idx > old_idx) else target_idx
+        )
+        dst_track.devices.insert(insert_at, device)
+
+    library.load_item = load_item
+    library.plugins = item(
+        "Plug-Ins",
+        [
+            item("EPiano", uri="plugin:epiano"),
+            item("DelayFX", uri="plugin:delay"),
+            item("NoDeviceClip", uri="clip:none"),
+        ],
+    )
+
+    # Preflight fails BEFORE calling load_item when Live < 12.3 lacks move_device
+    no_api = bridge.dispatch(
+        {
+            "type": "load_browser_item",
+            "params": {"track_index": 0, "item_uri": "plugin:epiano", "device_index": 0},
+        }
+    )
+    assert no_api["status"] == "error"
+    assert no_api["details"]["may_have_applied"] is False
+    assert loaded_calls == []
+
+    # Enable Live 12.3+ move_device
+    bridge._song.move_device = move_device
+
+    # Out-of-range device_index fails BEFORE load_item
+    oob = bridge.dispatch(
+        {
+            "type": "load_browser_item",
+            "params": {"track_index": 0, "item_uri": "plugin:epiano", "device_index": 5},
+        }
+    )
+    assert oob["status"] == "error" and oob["details"]["may_have_applied"] is False
+    assert loaded_calls == []
+
+    # Load onto regular track at device_index=0 moves newly loaded device ahead of EQ & Limiter
+    placed = bridge.dispatch(
+        {
+            "type": "load_browser_item",
+            "params": {"track_index": 0, "item_uri": "plugin:epiano", "device_index": 0},
+        }
+    )
+    assert placed["status"] == "success", placed
+    assert placed["result"]["device_index"] == 0
+    assert [d.name for d in track.devices] == ["EPiano", "EQ Eight", "Limiter"]
+
+    # Load without device_index reports the observed device_index
+    appended = bridge.dispatch(
+        {"type": "load_browser_item", "params": {"track_index": 0, "item_uri": "plugin:delay"}}
+    )
+    assert appended["status"] == "success" and appended["result"]["device_index"] == 3
+
+    # Return and Master tracks support positioned loading too
+    ret_res = bridge.dispatch(
+        {
+            "type": "load_device_to_return",
+            "params": {"return_index": 0, "item_uri": "plugin:delay", "device_index": 0},
+        }
+    )
+    assert ret_res["status"] == "success" and ret_res["result"]["device_index"] == 0
+    assert [d.name for d in ret.devices] == ["DelayFX", "Reverb"]
+
+    master_res = bridge.dispatch(
+        {
+            "type": "load_device_to_master",
+            "params": {"item_uri": "plugin:delay", "device_index": 0},
+        }
+    )
+    assert master_res["status"] == "success" and master_res["result"]["device_index"] == 0
+    assert [d.name for d in master.devices] == ["DelayFX", "MasterLim"]
+
+    # Batch preflight accepts device_index on load_browser_item
+    batched = bridge.dispatch(
+        {
+            "type": "batch",
+            "params": {
+                "commands": [
+                    {
+                        "type": "load_browser_item",
+                        "params": {"track_index": 0, "uri": "plugin:delay", "device_index": 1},
+                    }
+                ]
+            },
+        }
+    )
+    assert batched["status"] == "success", batched
+    assert batched["result"]["results"][0]["result"]["device_index"] == 1
+
+    # Item that adds no device reports honest post-load error with may_have_applied=True
+    no_dev = bridge.dispatch(
+        {
+            "type": "load_browser_item",
+            "params": {"track_index": 0, "item_uri": "clip:none", "device_index": 0},
+        }
+    )
+    assert no_dev["status"] == "error" and no_dev["details"]["may_have_applied"] is True
+
+    # Post-load move failure reports actual loaded device_index honestly
+    def failing_move(*_args):
+        raise RuntimeError("Cannot place instrument after audio effect")
+
+    bridge._song.move_device = failing_move
+    move_err = bridge.dispatch(
+        {
+            "type": "load_browser_item",
+            "params": {"track_index": 0, "item_uri": "plugin:epiano", "device_index": 1},
+        }
+    )
+    assert move_err["status"] == "error"
+    assert move_err["details"]["may_have_applied"] is True
+    assert move_err["details"]["loaded"] is True
+    assert move_err["details"]["device_index"] == len(track.devices) - 1

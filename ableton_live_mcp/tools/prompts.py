@@ -34,8 +34,8 @@ def mix_and_master() -> str:
 3. Shared space: create_track(kind="return") if needed, insert_device(track_index=0,
    track_type="return", device_name="Reverb"), then set sends via set_track_settings.
 4. Character: insert_device (EQ Eight, Compressor, Saturator), then
-   get_device_parameters(..., query=...) BEFORE set_device_parameter (supports display
-   units like "250 Hz" and "-3 dB").
+   get_device_parameters(..., query=...) BEFORE set_device_parameter (supports
+   batch `values={...}` patches and display units like "250 Hz" and "-3 dB").
 5. Master: insert_device(track_index=0, track_type="master", device_name="Limiter"),
    get_device_parameters(track_index=0, device_index=..., track_type="master"), and
    set Ceiling to "-1 dB".
@@ -90,4 +90,4 @@ def analyze_and_improve() -> str:
 4. Make fixes (set_track_settings, set_device_parameter, edit_notes), calling
    session_diff before and after to verify changes.
 5. For ducking, use set_device_routing to sidechain a Compressor to the kick, then
-   enable its Sidechain parameter."""
+   enable its "S/C On" parameter."""

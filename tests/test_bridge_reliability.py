@@ -268,14 +268,16 @@ def test_stale_track_guard_including_bridge_restart(bridge):
     bridge._song.tracks = [first, second]
     ids = bridge._snapshot_track_ids(bridge._song.tracks)
     bridge._song.tracks.reverse()
-    with pytest.raises(ValueError, match="Stale"):
+    with pytest.raises(Exception, match="Stale") as exc:
         bridge._guard_target({"track_index": 0, "expected_track_id": ids[0]})
+    assert exc.value.details["may_have_applied"] is False
     assert bridge._guard_target({"track_index": 1, "expected_track_id": ids[0]}) == {
         "track_index": 1
     }
     del bridge._snapshot_scope
-    with pytest.raises(ValueError, match="Stale"):
+    with pytest.raises(Exception, match="Stale") as exc2:
         bridge._guard_target({"track_index": 1, "expected_track_id": ids[0]})
+    assert exc2.value.details["may_have_applied"] is False
 
 
 def test_browser_scan_is_bounded_and_reports_partial(bridge):
@@ -374,11 +376,13 @@ def test_recording_guard_preserves_another_tracks_recording(bridge):
         "enabled": False
     }
     original.arm = True
-    with pytest.raises(ValueError, match="ownership changed"):
+    with pytest.raises(Exception, match="ownership changed") as exc:
         bridge._guard_target({"expected_recording_track_id": owner, "enabled": False})
+    assert exc.value.details["may_have_applied"] is False
     bridge._song.tracks = [original]
-    with pytest.raises(ValueError, match="ownership changed"):
+    with pytest.raises(Exception, match="ownership changed") as exc2:
         bridge._guard_target({"expected_recording_track_id": owner, "enabled": False})
+    assert exc2.value.details["may_have_applied"] is False
 
 
 def test_browser_reaches_later_roots_and_yields(bridge):
@@ -946,7 +950,7 @@ def test_device_assembly_and_plugin_state_commands(bridge):
 
     # PluginDevice preset info & switching + editor window
     plugin = SimpleNamespace(
-        name="Serum 2",
+        name="PolySynth 2",
         class_name="PluginDevice",
         presets=("Init", "Warm Pad", "Acid Lead"),
         selected_preset_index=0,
@@ -1409,7 +1413,7 @@ def test_set_loop_orders_writes_within_song_length_and_rolls_back_on_error(bridg
             self.song_length = song_length
             self._loop_start = 0.0
             self._loop_length = 208.0
-            self._loop = True
+            self.loop = True
 
         @property
         def loop_start(self):
@@ -1431,14 +1435,6 @@ def test_set_loop_orders_writes_within_song_length_and_rolls_back_on_error(bridg
                 raise RuntimeError("Cannot set the Looplength behind the Songlength")
             self._loop_length = v
 
-        @property
-        def loop(self):
-            return self._loop
-
-        @loop.setter
-        def loop(self, v):
-            self._loop = v
-
     bounded = BoundedLoopSong()
     bridge._song = bounded
     try:
@@ -1456,11 +1452,323 @@ def test_set_loop_orders_writes_within_song_length_and_rolls_back_on_error(bridg
         assert back["status"] == "success", back
         assert (bounded.loop_start, bounded.loop_length, bounded.loop) == (0.0, 208.0, False)
 
+        # Moving forward while growing length (0, 8) -> (144, 64) also stays in bounds.
+        bridge.dispatch(
+            {"type": "set_loop", "params": {"start": 0.0, "length": 8.0, "enabled": False}}
+        )
+        grow = bridge.dispatch(
+            {"type": "set_loop", "params": {"start": 144.0, "length": 64.0, "enabled": True}}
+        )
+        assert grow["status"] == "success", grow
+        assert (bounded.loop_start, bounded.loop_length, bounded.loop) == (144.0, 64.0, True)
+
         # Genuinely out-of-bounds loop rolls back cleanly and reports may_have_applied=False.
         oob = bridge.dispatch(
             {"type": "set_loop", "params": {"start": 240.0, "length": 8.0, "enabled": True}}
         )
         assert oob["status"] == "error" and oob["details"]["may_have_applied"] is False
-        assert (bounded.loop_start, bounded.loop_length, bounded.loop) == (0.0, 208.0, False)
+        assert (bounded.loop_start, bounded.loop_length, bounded.loop) == (144.0, 64.0, True)
     finally:
         bridge._song = song
+
+
+def test_return_track_settings_and_insert_device_not_found(bridge):
+    S = SimpleNamespace
+
+    def _param(val, lo=0.0, hi=1.0):
+        return S(value=val, min=lo, max=hi)
+
+    ret = S(
+        name="C-Return",
+        mute=False,
+        solo=False,
+        color_index=0,
+        mixer_device=S(volume=_param(0.85), panning=_param(0.0, -1.0, 1.0)),
+    )
+    bridge._song.return_tracks = [ret]
+    bridge._song.create_return_track = lambda: bridge._song.return_tracks.append(
+        S(
+            name="D-Return",
+            mute=False,
+            solo=False,
+            color_index=0,
+            mixer_device=S(volume=_param(0.85), panning=_param(0.0, -1.0, 1.0)),
+        )
+    )
+
+    created = bridge.dispatch({"type": "create_return_track", "params": {}})
+    assert created["status"] == "success" and created["result"] == {
+        "index": 1,
+        "return_track_count": 2,
+    }
+    res = bridge.dispatch(
+        {
+            "type": "batch",
+            "params": {
+                "commands": [
+                    {
+                        "type": "set_track_name",
+                        "params": {"track_index": 1, "name": "D-Tape", "track_type": "return"},
+                    },
+                    {
+                        "type": "set_track_volume",
+                        "params": {"track_index": 1, "volume": 0.6, "track_type": "return"},
+                    },
+                    {
+                        "type": "set_track_pan",
+                        "params": {"track_index": 1, "pan": -0.25, "track_type": "return"},
+                    },
+                    {
+                        "type": "set_track_mute",
+                        "params": {"track_index": 1, "mute": True, "track_type": "return"},
+                    },
+                    {
+                        "type": "set_track_solo",
+                        "params": {"track_index": 1, "solo": True, "track_type": "return"},
+                    },
+                    {
+                        "type": "set_track_color",
+                        "params": {"track_index": 1, "color_index": 12, "track_type": "return"},
+                    },
+                ]
+            },
+        }
+    )
+    assert res["status"] == "success", res
+    d_ret = bridge._song.return_tracks[1]
+    assert (d_ret.name, d_ret.mute, d_ret.solo, d_ret.color_index) == ("D-Tape", True, True, 12)
+    assert d_ret.mixer_device.volume.value == pytest.approx(0.6)
+    assert d_ret.mixer_device.panning.value == pytest.approx(-0.25)
+
+    # insert_device not-found failure reports may_have_applied=False + search_browser hint.
+    def _missing(name, *_):
+        raise RuntimeError(f"Device {name} not found.")
+
+    bridge._song.tracks = [S(name="Keys", devices=[], insert_device=_missing)]
+    err = bridge.dispatch(
+        {"type": "insert_device", "params": {"track_index": 0, "device_name": "Auto Pan"}}
+    )
+    assert err["status"] == "error"
+    assert err["details"]["may_have_applied"] is False
+    assert "search_browser" in err["message"]
+
+
+def test_drum_pad_rename_stale_track_guard_and_confirmed_jump(bridge):
+    S = SimpleNamespace
+
+    # 1. DrumPad.name is read-only in Live and mirrors chains[0].name.
+    class LiveDrumPad:
+        def __init__(self, note, chains):
+            self.note = note
+            self.chains = chains
+            self.mute = False
+            self.solo = False
+
+        @property
+        def name(self):
+            return self.chains[0].name if self.chains else f"Note {self.note}"
+
+    kick_chain = S(name="Kick")
+    kick_pad = LiveDrumPad(36, [kick_chain])
+    empty_pad = LiveDrumPad(37, [])
+    rack = S(name="Drum Rack", can_have_drum_pads=True, drum_pads=[kick_pad, empty_pad])
+    bridge._song.tracks = [S(name="Drums", devices=[rack])]
+
+    ok = bridge.dispatch(
+        {
+            "type": "set_drum_pad",
+            "params": {
+                "track_index": 0,
+                "device_index": 0,
+                "note": 36,
+                "name": "UKG Kick",
+                "mute": True,
+            },
+        }
+    )
+    assert ok["status"] == "success", ok
+    assert ok["result"] == {"mute": True, "name": "UKG Kick"}
+    assert kick_pad.name == "UKG Kick" and kick_pad.mute is True
+
+    # Empty pad rename rejects BEFORE mutating mute/solo and reports may_have_applied=False.
+    empty_err = bridge.dispatch(
+        {
+            "type": "set_drum_pad",
+            "params": {
+                "track_index": 0,
+                "device_index": 0,
+                "note": 37,
+                "name": "Rim",
+                "mute": True,
+            },
+        }
+    )
+    assert empty_err["status"] == "error"
+    assert empty_err["details"]["may_have_applied"] is False
+    assert empty_pad.mute is False
+
+    # 2. Stale expected_track_id rejects with may_have_applied=False before deleting.
+    bridge._song.tracks = [S(name="One"), S(name="Two")]
+    deleted = []
+    bridge._song.delete_track = lambda idx: deleted.append(idx)
+    stale = bridge.dispatch(
+        {
+            "type": "delete_track",
+            "params": {"track_index": 1, "expected_track_id": "stale:999"},
+        }
+    )
+    assert stale["status"] == "error"
+    assert "Stale track target" in stale["message"]
+    assert stale["details"]["may_have_applied"] is False
+    assert deleted == []
+
+    # 3. jump_by and jump_to_cue confirm async song-time updates on a later Live tick.
+    pending_time = [None]
+    bridge._song.current_song_time = 8.0
+    bridge._song.is_playing = False
+    bridge._song.tempo = 126.0
+    bridge._song.cue_points = [S(name="Intro", time=0.0), S(name="Drop", time=16.0)]
+
+    def delayed_jump(delta):
+        pending_time[0] = max(0.0, bridge._song.current_song_time + delta)
+
+    def delayed_next_cue():
+        pending_time[0] = 16.0
+
+    bridge._song.jump_by = delayed_jump
+    bridge._song.jump_to_next_cue = delayed_next_cue
+    orig_schedule = bridge._schedule_main
+
+    def ticking_schedule(fn, **kw):
+        def step():
+            if pending_time[0] is not None:
+                bridge._song.current_song_time = pending_time[0]
+                pending_time[0] = None
+            fn()
+
+        return orig_schedule(step, **kw)
+
+    bridge._schedule_main = ticking_schedule
+    jumped = bridge.dispatch({"type": "jump_by", "params": {"beats": 4.0}})
+    assert jumped["status"] == "success", jumped
+    assert jumped["result"]["current_song_time"] == 12.0
+    assert jumped["result"]["confirmed"] is True
+
+    cued = bridge.dispatch({"type": "jump_to_cue", "params": {"direction": 1}})
+    assert cued["status"] == "success", cued
+    assert cued["result"]["current_song_time"] == 16.0
+    assert cued["result"]["confirmed"] is True
+
+
+def test_simpler_chain_target_preflight_and_rich_track_info(bridge, tmp_path):
+    S = SimpleNamespace
+    sample = tmp_path / "kick.wav"
+    sample.write_bytes(b"RIFF0000WAVE")
+
+    replaced = []
+    simpler = S(
+        name="Simpler",
+        class_name="OriginalSimpler",
+        playback_mode=0,
+        sample=S(file_path=str(sample)),
+        replace_sample=lambda p: replaced.append(p),
+    )
+    rack = S(
+        name="Drum Rack",
+        class_name="DrumGroupDevice",
+        can_have_chains=True,
+        chains=[S(name="Kick", devices=[simpler])],
+    )
+    ret_dev = S(name="Reverb", class_name="Reverb", type=2)
+    master_dev = S(name="Limiter", class_name="Limiter", type=2)
+    bridge._song.tracks = [S(name="Drums", devices=[rack])]
+    bridge._song.return_tracks = [
+        S(
+            name="A-Reverb",
+            mute=False,
+            solo=False,
+            mixer_device=S(volume=S(value=0.8), panning=S(value=-0.1)),
+            devices=[ret_dev],
+        )
+    ]
+    bridge._song.master_track = S(
+        mixer_device=S(volume=S(value=0.85), panning=S(value=0.0)),
+        devices=[master_dev],
+    )
+
+    # Non-Simpler target reports clear error with may_have_applied=False.
+    bad = bridge.dispatch(
+        {
+            "type": "replace_simpler_sample",
+            "params": {"track_index": 0, "device_index": 0, "path": str(sample)},
+        }
+    )
+    assert bad["status"] == "error"
+    assert "not a Simpler" in bad["message"]
+    assert bad["details"]["may_have_applied"] is False
+
+    # Nested chain Simpler supports replace_simpler_sample and set_simpler_playback_mode.
+    ok_sample = bridge.dispatch(
+        {
+            "type": "replace_simpler_sample",
+            "params": {
+                "track_index": 0,
+                "device_index": 0,
+                "chain_index": 0,
+                "chain_device_index": 0,
+                "path": str(sample),
+            },
+        }
+    )
+    assert ok_sample["status"] == "success", ok_sample
+    assert replaced == [str(sample)]
+
+    ok_mode = bridge.dispatch(
+        {
+            "type": "set_simpler_playback_mode",
+            "params": {
+                "track_index": 0,
+                "device_index": 0,
+                "chain_index": 0,
+                "chain_device_index": 0,
+                "mode": 1,
+            },
+        }
+    )
+    assert ok_mode["status"] == "success" and simpler.playback_mode == 1
+
+    # Return tracks and Master report mixer & device lists.
+    rets = bridge.dispatch({"type": "get_return_tracks", "params": {}})["result"]["return_tracks"]
+    assert rets[0]["volume"] == 0.8 and rets[0]["devices"][0]["name"] == "Reverb"
+    session = bridge.dispatch({"type": "get_session_info", "params": {}})["result"]
+    assert session["master_track"]["devices"][0]["name"] == "Limiter"
+
+    # Batch step-1 failure says "No edits were applied." rather than "not rolled back".
+    b_err = bridge.dispatch(
+        {
+            "type": "batch",
+            "params": {
+                "commands": [
+                    {
+                        "type": "set_device_parameter",
+                        "params": {
+                            "track_index": 0,
+                            "device_index": 0,
+                            "parameter": "NoSuchParam",
+                            "value": 0.5,
+                        },
+                    }
+                ]
+            },
+        }
+    )
+    assert b_err["status"] == "error" and "No edits were applied." in b_err["message"]
+
+    # Duplicating a Group Track finds the newly added copy rather than assuming index + 1.
+    grp, child = S(name="Group"), S(name="Child")
+    bridge._song.tracks = [grp, child]
+    bridge._song.duplicate_track = lambda _idx: bridge._song.tracks.extend(
+        [S(name="Group Copy"), S(name="Child Copy")]
+    )
+    dup = bridge.dispatch({"type": "duplicate_track", "params": {"track_index": 0}})["result"]
+    assert dup["index"] == 2 and dup["name"] == "Group Copy" and dup["track_count"] == 4

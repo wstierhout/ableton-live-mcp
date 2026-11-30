@@ -122,7 +122,9 @@ def write_clip_notation(
                 "Compact bar|beat MIDI lines (1-indexed, Live C3=60). Syntax: "
                 "`<bar[-end]>|<beat[+num/den][,beat...]> <pitches|drum_names> "
                 "[d<beats>|n/<val>[.|t]] [v<1-127>] [p<0-1>] [mute]`. "
-                "Example: `1|1 C3 E3 G3 d4 v72\\n1-4|1,3 kick n/16 v105`."
+                "Use decimals like `1|3.75` for exact beat fractions; `+num/den` adds "
+                "a musical note value (whole note = 4 beats, so `+1/16` = +0.25 beats, "
+                "`+1/8` = +0.5 beats). Example: `1|1 C3 E3 G3 d4 v72\\n1-4|1,3 kick n/16 v105`."
             ),
         ),
     ],
@@ -155,13 +157,22 @@ def write_clip_notation(
             "note_count": written.get("note_count"),
         }
     written = write_midi_clip(conn, track_index, clip_index, clip_len, notes)
-    return {
+    out = {
         "mode": "replace",
         "length": clip_len,
         "bars": round(clip_len / beats_per_bar, 4),
         "submitted_note_count": len(notes),
         **written,
     }
+    oob = sum(1 for n in notes if float(n["start_time"]) >= clip_len)
+    if oob:
+        out["out_of_bounds_count"] = oob
+        oob_msg = (
+            f"{oob} note(s) start at or past clip length {clip_len} beats "
+            "(check bar|beat positions or omit length to auto-size)"
+        )
+        out["warning"] = "; ".join(part for part in (out.get("warning"), oob_msg) if part)
+    return out
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=True))

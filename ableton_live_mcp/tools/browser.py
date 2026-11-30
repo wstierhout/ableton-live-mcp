@@ -83,7 +83,10 @@ def load_drum_kit(
         (
             item
             for item in result.get("items", [])
-            if item.get("is_loadable") and isinstance(item.get("uri"), str) and item["uri"]
+            if item.get("is_loadable")
+            and isinstance(item.get("uri"), str)
+            and item["uri"]
+            and item["uri"] != rack_uri
         ),
         None,
     )

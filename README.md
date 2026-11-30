@@ -23,28 +23,30 @@ with per-tool documentation, read-only and destructive hints, and workflow promp
 ## 2.0 release
 
 Version **2.0.0** consolidates the MCP surface from 166 legacy single-property tools
-down to **73 cohesive, typed tools** (cutting schema token overhead dramatically and
+down to **73 cohesive, typed tools** (cutting schema token overhead ~30% and
 enabling multi-field patches like `set_track_settings`, `set_clip_settings`, and
-`set_session_settings` in one call) with zero lost capability. It includes clip
-automation duration/ramp fixes and `read_automation`, combined parameter conversion
-fixes from
-[#4](https://github.com/wstierhout/ableton-live-mcp/pull/4),
-[#5](https://github.com/wstierhout/ableton-live-mcp/pull/5),
-[#6](https://github.com/wstierhout/ableton-live-mcp/pull/6), and
-[#7](https://github.com/wstierhout/ableton-live-mcp/pull/7), plus fast
-`Live.Base.Timer` main-thread dispatch, cached browser search, Live 12.3/12.4
-programmatic device & rack assembly (`insert_device`, `move_device`,
-`insert_rack_chain`, VST/AU plugin presets/editor), compact `bar|beat` MIDI
-notation (`write_clip_notation`, `read_clip_notation`), and closed-loop audio
-analysis (BS.1770-4 LUFS, true peak, 7-band spectrum, stereo image, section-sliced
-`compare_audio_files`, and inline spectrogram PNGs via `visualize_audio_file`).
-Arrangement automation from [#8](https://github.com/wstierhout/ableton-live-mcp/pull/8)
-is deferred.
+`set_session_settings` in one call) with zero lost capability. Highlights include:
 
-See the [2.0.0 changelog and upgrade notes](CHANGELOG.md#200) before upgrading
-clients or custom integrations. Live validation for 2.0.0 targets macOS with
-Ableton Live 12.4.16; Windows and Live 11 compatibility code is retained, but
-those environments remain unverified.
+- **Clip automation & parameter conversion**: hold durations, bounded ramps,
+  `read_automation`, multi-parameter `set_device_parameter(..., values={...})`
+  patches, generic display-unit conversion and bounds across native and third-party
+  VST/AU plugins, VST3-first browser search, and honest AU/VST limitation hints.
+- **Live 12.3/12.4 device & rack assembly + plugin control**: `insert_device`,
+  `move_device`, `insert_rack_chain`, positioned `load_browser_item(..., device_index=...)`,
+  and `get_plugin_info` / `set_plugin_state`, plus Live 12.4 `.als`
+  VST3/VST2/AU/Max for Live device detection in `inspect_als`.
+- **Compact `bar|beat` MIDI notation**: `write_clip_notation` and `read_clip_notation`
+  for 3–5× smaller MIDI payloads and round-trip clip editing.
+- **Closed-loop audio analysis ("AI Ears") & timeout-proof capture**: calibrated LUFS,
+  true peak, 7-band spectrum, stereo image, A/B `compare_audio_files`, inline
+  spectrogram PNGs (`visualize_audio_file`), and long-polling `record_section` with
+  playhead-stall protection.
+- **Bridge protocol 2 & performance**: fast `Live.Base.Timer` dispatch, cached browser
+  search, return-track settings, and mutation receipts.
+
+See the [2.0.0 changelog](CHANGELOG.md#200) for full details. Live validation for 2.0.0
+targets macOS with Ableton Live 12.4.16; Windows and Live 11 compatibility code is
+retained, but those environments remain unverified.
 
 ## Quickstart
 
@@ -109,8 +111,9 @@ This selection is required for every MCP client. Installation copies
 the Remote Script; selecting the Control Surface starts it inside Live. The bridge
 uses a local socket, so its row does not need hardware MIDI input/output ports.
 
-Run the installer again after upgrading the package so
-the Live-side script stays version-matched. See Ableton's
+Rerun `uvx mcp-server-ableton-live@2.0.0 install` after upgrading from 1.x — it
+automatically backs up and upgrades unmodified official 1.x scripts (just restart Live;
+your Control Surface selection stays intact). See Ableton's
 [guide to third-party Remote Scripts](https://help.ableton.com/hc/en-us/articles/209072009-Installing-third-party-remote-scripts)
 if the entry does not appear.
 
@@ -121,9 +124,9 @@ uvx mcp-server-ableton-live@2.0.0 doctor --json
 ```
 
 Use the same `--user-library "/path/to/User Library"` for install and doctor if your
-library has moved. If an older/different script exists, installation stops: review
-it before adding `--replace`. A unique backup is retained. Restart Live before
-diagnosing; doctor checks both installed bytes and the running bridge version.
+library has moved. If a customized or third-party script exists, installation stops:
+review it before adding `--replace`. Restart Live before diagnosing; doctor checks
+both installed bytes and the running bridge version.
 
 **4. Start read-only.** Ask for the tempo and track names without changes. Then,
 in a disposable set, try: "Make a lofi beat at 80 BPM with a dusty drum kit,
@@ -134,14 +137,14 @@ an upright bass, and Rhodes chords, then put a limiter on the master at -1 dB."
 | Area | Tools |
 |---|---|
 | Session and transport | session info, one-call session snapshot, play/stop, tempo, tap tempo, time signature, loop, locators and cue navigation, scenes, undo/redo, capture MIDI, song scale, global groove and swing, Ableton Link |
-| Tracks and mixer | create and delete MIDI, audio, and return tracks; delete devices; take lanes; group-track fold; volume, pan, mute, solo, arm, sends; input/output routing; meters |
-| Clips and notes | create clips, write and edit MIDI notes (with probability), quantize with strength, Groove Pool swing, loop, gain, pitch, warp mode |
-| Devices | browse and search by name, load instruments and effects onto any track including Master and Returns, read and set any parameter, sidechain routing, sample preview, rack macro variations, Simpler sample slicing, per-pad drum control, curated device knowledge base |
+| Tracks and mixer | create, name, and delete MIDI, audio, and return tracks; delete devices; take lanes; group-track fold; volume, pan, mute, solo (including return tracks), arm, sends; input/output routing; meters |
+| Clips and notes | create MIDI and audio clips, compact `bar|beat` MIDI notation (`write_clip_notation`/`read_clip_notation`), edit MIDI notes (with probability), quantize with strength, Groove Pool swing, loop, gain, pitch, warp mode |
+| Devices and plugins | browse and VST3-first plugin search, load/insert/move native devices and rack chains onto any track including Master and Returns, read/set parameters with display units & bounds, VST/AU presets and editor window toggle, sidechain routing, sample preview, rack macro variations, Simpler sample slicing, per-pad drum control, curated device knowledge base |
 | Arrangement | place clips on the timeline, read and delete arrangement clips, write and read clip automation |
 | Generators | drum patterns in 7 styles, euclidean rhythms, chord progressions, voice-led jazz voicings, 50-plus genre-aware progressions, voice-leading melodies, walking basslines, motif transforms (invert, retrograde, augment), minimalist processes, humanize, one-call session setup |
 | Batch | run many edits in one round trip; native Undo may require multiple steps |
-| Audio and analysis | record a section to a WAV without the Export dialog, detect key and scale, scan the mix for problems, diff the session since the last check |
-| Offline (no Live) | summarize, list tracks, extract MIDI, detect key, read mixer and locator detail, diff two versions, lint a saved `.als`, and parse `.adg`/`.adv` racks with edition detection |
+| Audio and analysis | timeout-proof long-polling `record_section`, BS.1770-4 LUFS/true-peak/spectrum/stereo `analyze_audio_file`, loudness-matched `compare_audio_files`, inline spectrogram PNGs (`visualize_audio_file`), detect key and scale, scan the mix for problems, diff the session since the last check |
+| Offline (no Live) | summarize, list tracks (including Live 12.4 VST3/VST2/AU/Max for Live devices), extract MIDI, detect key, read mixer and locator detail, diff two versions, lint a saved `.als`, and parse `.adg`/`.adv` racks with edition detection |
 | Recipes | scaffold a genre starter (lofi, house) in one call |
 
 There are also five workflow prompts (`make_a_beat`, `mix_and_master`, `start_a_track`,
@@ -251,14 +254,13 @@ Unset loads everything.
   budgets. Check `partial` and `limit_reasons` before treating a missing match or
   key estimate as complete coverage.
 
-The reliability updates require bridge protocol 2. After updating the server,
-run `uvx mcp-server-ableton-live@2.0.0 install` (review `--replace` when the
-installer reports a different existing script) and restart/reload the Control
-Surface. `uv` remains the installation and launch tool. Audio calculations use an
-optional native module supplied in platform wheels; a universal Python wheel
-provides a compiler-free fallback where no native wheel matches. Source builds
-can select that fallback with `ABLETON_MCP_PURE_PYTHON=1`. The Live-side Remote
-Script remains Python 3.7 compatible.
+The reliability updates require bridge protocol 2; rerun
+`uvx mcp-server-ableton-live@2.0.0 install` and restart Live after updating. `uv`
+remains the installation and launch tool. Audio calculations use an optional native
+module supplied in platform wheels; a universal Python wheel provides a compiler-free
+fallback where no native wheel matches. Source builds can select that fallback with
+`ABLETON_MCP_PURE_PYTHON=1`. The Live-side Remote Script remains Python 3.7
+compatible.
 
 ## Troubleshooting
 

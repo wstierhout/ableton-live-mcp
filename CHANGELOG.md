@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0
+## 2.0.0 — 2026-11-30
 
 Live validation targets macOS with Ableton Live 12.4.16; Windows and Live 11
 compatibility code is retained but remains unverified.
@@ -18,8 +18,10 @@ compatibility code is retained but remains unverified.
     `create_track(kind=...)`, `set_track_settings(...)` multi-field patch, unified
     `delete_track` and `delete_device`.
   - `devices`: unified `track_type` + `chain_index`/`chain_device_index` on
-    `get_device_parameters` and `set_device_parameter`, unified `set_device_enabled`
-    and `load_browser_item`, `get_rack_info`, and `describe_device(device_name=None)`.
+    `get_device_parameters` and `set_device_parameter` (plus batch `values={...}`
+    multi-parameter patches in one round-trip), unified `set_device_enabled` and
+    `load_browser_item` (with optional `device_index` placement on Live 12.3+),
+    `get_rack_info`, and `describe_device(device_name=None)`.
   - `clips`: `create_clip` (MIDI or `audio_path`), `edit_notes(replace=...)`,
     `set_clip_settings(...)`, `clip_playback`, and `clip_operation` (incl. quantize &
     `duplicate_to`).
@@ -27,11 +29,13 @@ compatibility code is retained but remains unverified.
     `preview_browser`, `detect_key(scope=...)`, `inspect_als(view=...)`,
     `inspect_adg(view=...)`, `generate_drums`, `generate_chords`, `generate_bass`,
     `transform_clip(op='humanize'|...)`, and `generate_process`.
-- **Upgrade server and Remote Script together:** run `uvx mcp-server-ableton-live@2.0.0 install`
-  (review existing scripts before `--replace`), restart Ableton Live, and confirm
-  `uvx mcp-server-ableton-live@2.0.0 doctor --json` reports `"ok": true` and bridge
-  protocol 2. Protocol-2 writes fail closed on older bridges while offline and
-  read-only tools remain available.
+- **Upgrade server and Remote Script together:** bump your client config to `@2.0.0`
+  (Codex `codex mcp add` overwrites in place; Claude Code needs `claude mcp remove AbletonMCP -s user`
+  first), run `uvx mcp-server-ableton-live@2.0.0 install` (automatically backs up and
+  upgrades unmodified official 1.x scripts without `--replace`), restart Ableton Live,
+  and confirm `uvx mcp-server-ableton-live@2.0.0 doctor --json` reports `"ok": true`
+  and `"bridge_protocol": 2`. Protocol-2 writes fail closed on older bridges while
+  offline and read-only tools remain available.
 - **Direct Python callers & structured results:** MCP tool replies keep text output
   and consistently expose JSON under `structuredContent.data` (or
   `structuredContent.error` with `isError=true`). Direct Python callers of JSON tools
@@ -73,24 +77,33 @@ compatibility code is retained but remains unverified.
   sub-beat fractions, dotted/triplet note lengths, drum names, velocity, and
   probability) for 3–5× smaller MIDI payloads and round-trip clip editing;
   `batch_commands` also auto-compiles `write_clip_notation` steps.
-- **Parameter conversion & lookup hints** (combining [#6](https://github.com/wstierhout/ableton-live-mcp/pull/6)
-  and [#7](https://github.com/wstierhout/ableton-live-mcp/pull/7)): native numeric
-  strings, `-inf dB` display endpoints, quantized label matching with warnings,
-  close-match `"Did you mean: ..."` suggestions on unknown parameter names, and
+- **Parameter conversion, third-party plugin ergonomics & lookup hints** (combining
+  [#6](https://github.com/wstierhout/ableton-live-mcp/pull/6) and
+  [#7](https://github.com/wstierhout/ableton-live-mcp/pull/7)): native numeric
+  strings, `-inf dB` display endpoints, generic display-unit resolution across
+  native and third-party VST/AU plugins (`dB`, `Hz`/`kHz`, `µs`/`ms`/`s`, `%`,
+  `x`/`×`, `:1`/`∞:1`, `st`, `dB/oct`, `°`, bipolar pan `25L`/`C`/`25R`/`%L`, and
+  outer sentinels like `Off`), `display_min`/`display_max` bounds (capped at
+  `<= 128` parameters), `plugin_format` (`vst3`/`vst2`/`au`) metadata with
+  VST3-first browser ranking, honest AU/VST limitation hints (Configure-mode
+  unmapped parameters, 0–1 host presets, unitless AU floats), quantized label
+  matching with warnings, close-match `"Did you mean: ..."` suggestions, and
   shared conversion/readback across top-level, Return, Master, and rack-chain
-  setters. Pre-mutation parameter/device lookup failures report `may_have_applied: false`.
-- **Arrangement automation deferred**: [#8](https://github.com/wstierhout/ableton-live-mcp/pull/8)
-  remains deferred for separate review of clip-rebuild safety and envelope
-  preservation.
+  setters (`may_have_applied: false` on pre-mutation lookup failures).
+- **Return-track settings & Live 12.4 `.als` plug-ins**: added return-track
+  naming and mixer settings (`create_track(kind='return', name=...)`,
+  `set_track_settings(track_type='return', ...)`), plus Live 12.4 VST3/VST2/AU/
+  Max for Live device name extraction in `inspect_als`.
 - **Exact recording capture, timeout-proof long-polling & recovery**:
   `record_section` extracts exact PCM sample frames using Live's warp markers while
   preserving `raw_file_path` (no `clip.crop()` Undo pollution), auto-pauses and
   restores wrapping Arrangement loops by default (`disable_loop=true`), switches
   long captures (> `wait_seconds`, default 45 s) to a managed background `job_id`
   poll/cancel flow so multi-minute captures never hit 60–120 s client timeouts,
-  disarms owned tracks on completion, cancellation, or server shutdown, retains
-  completed/partial takes on stop-window or timeout failures, and preserves
-  intervening user seeks.
+  disarms owned tracks on completion, cancellation, or server shutdown, detects
+  stalled playheads early (`8 s` stall timeout) and cleans up empty `Bounce`
+  tracks, retains completed/partial takes on stop-window or timeout failures, and
+  preserves intervening user seeks.
 
 ### Reliability, safety & performance
 
@@ -118,8 +131,8 @@ compatibility code is retained but remains unverified.
   compiler-free pure-Python fallback wheel; `Live.Base.Timer` main-thread
   dispatch (falling back to non-zero `schedule_message(1, ...)`), `TCP_NODELAY`,
   per-root TTL browser search cache with `refresh=true`, single-call
-  `write_midi_clip` & batched recipes, optional `query` filter on
-  `get_*_device_parameters`, and populated-only `get_track_info` clip slots by
+  `write_clip_notation` / `write_midi_clip` & batched recipes, optional `query` filter on
+  `get_device_parameters`, and populated-only `get_track_info` clip slots by
   default (`include_empty_slots=true` for all); fair multi-tick browser and
   Session-note scans with partial-coverage reporting; stat-validated,
   size-bounded `.als` parse cache; summary tools skip note-dictionary

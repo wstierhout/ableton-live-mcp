@@ -127,7 +127,7 @@ class WorkerMCP(FastMCP):
                     if mutates
                     else (
                         self._heavy_limit
-                        if fn.__name__.startswith(("als_", "adg_", "inspect_"))
+                        if fn.__name__.startswith(("als_", "inspect_"))
                         or fn.__name__
                         in ("analyze_audio_file", "compare_audio_files", "visualize_audio_file")
                         else None

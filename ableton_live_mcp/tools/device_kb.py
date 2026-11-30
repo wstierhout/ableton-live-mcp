@@ -30,7 +30,7 @@ DEVICE_KB = {
                 "unit": "db",
                 "note": "Band gain, -15 to +15 dB. Small moves (2-3 dB) go a long way.",
             },
-            {"name": "1 Resonance A", "unit": "curve", "note": "Q / bandwidth; higher = narrower."},
+            {"name": "1 Q A", "unit": "curve", "note": "Q / bandwidth; higher = narrower."},
         ],
         "tips": "For lofi, roll off highs above ~8 kHz and lows below ~40 Hz. Cut before you boost.",
     },
@@ -59,7 +59,7 @@ DEVICE_KB = {
             },
             {"name": "Dry/Wet", "unit": "linear", "note": "Parallel compression when below 100%."},
         ],
-        "tips": "For sidechain ducking, set the input routing (set_device_routing) to the kick, enable the Sidechain section, fast attack, release ~ an 8th note.",
+        "tips": "For sidechain ducking, set the input routing (set_device_routing) to the kick, enable 'S/C On', fast attack, release ~ an 8th note.",
     },
     "glue compressor": {
         "role": "Bus/master glue compressor (SSL-style).",
@@ -125,7 +125,11 @@ DEVICE_KB = {
     "utility": {
         "role": "Gain, width, mono, DC filter.",
         "params": [
-            {"name": "Gain", "unit": "db", "note": "Clean level trim."},
+            {
+                "name": "Output",
+                "unit": "db",
+                "note": "Clean level trim (named 'Gain' on older Live versions).",
+            },
             {
                 "name": "Stereo Width",
                 "unit": "linear",

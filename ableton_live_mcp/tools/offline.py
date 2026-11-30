@@ -37,14 +37,25 @@ def inspect_als(
     """Inspect a saved .als project file WITHOUT Ableton Live running.
 
     - view='summary' (default): Live version, tempo, meter, track/scene counts, track briefs.
-    - view='tracks': every track with its clip metadata (name, MIDI/audio, bounds, sample path).
-    - view='details': locators plus each track's fader volume, pan, and automation lane count.
+    - view='tracks': track briefs with clip metadata (optional `track_index` filters to one track).
+    - view='details': locators plus track volume, pan, and automation lane count (optional `track_index`).
     - view='midi' (requires `track_index`): extract MIDI note dicts for one track (<=32,000 notes).
     - view='unfinished': heuristic observations (unrecognized master dynamics, empty tracks/clips, muted)."""
     need_notes = view == "midi"
     data, err = _load(path, include_notes=need_notes, refresh=refresh)
     if err:
         raise ValueError(err)
+
+    def _select_tracks():
+        all_tracks = data["tracks"]
+        if track_index is None:
+            return all_tracks
+        match = next((t for t in all_tracks if t["index"] == track_index), None)
+        if match is None:
+            raise ValueError(
+                f"No track at index {track_index}; the set has {len(all_tracks)} tracks."
+            )
+        return [match]
 
     if view == "summary":
         return {
@@ -60,7 +71,7 @@ def inspect_als(
 
     if view == "tracks":
         tracks = []
-        for t in data["tracks"]:
+        for t in _select_tracks():
             entry = _track_brief(t)
             entry["clips"] = [
                 {
@@ -89,18 +100,14 @@ def inspect_als(
                 "pan": t["pan"],
                 "automation_lanes": t["automation_lanes"],
             }
-            for t in data["tracks"]
+            for t in _select_tracks()
         ]
         return {"path": data["path"], "locators": data["locators"], "tracks": tracks}
 
     if view == "midi":
         if track_index is None:
             raise ValueError("view='midi' requires `track_index`")
-        match = next((t for t in data["tracks"] if t["index"] == track_index), None)
-        if match is None:
-            raise ValueError(
-                f"No track at index {track_index}; the set has {len(data['tracks'])} tracks."
-            )
+        match = _select_tracks()[0]
         if match["note_count"] > 32000:
             raise ValueError("Track exceeds the 32000-note export limit; use a smaller saved track")
         clips = [

@@ -206,26 +206,46 @@ def test_als_extracts_live12_vst3_vst2_au_and_m4l_device_names(tmp_path):
               <PluginDesc>
                 <Vst3PluginInfo>
                   <Preset><Vst3Preset><Name Value=""/></Vst3Preset></Preset>
-                  <Name Value="Ghz Vulf Compressor 3"/>
+                  <Name Value="TapeComp 3"/>
                 </Vst3PluginInfo>
               </PluginDesc>
             </PluginDevice>
             <PluginDevice>
               <UserName Value=""/>
               <PluginDesc>
-                <VstPluginInfo><PlugName Value="Serum"/></VstPluginInfo>
+                <VstPluginInfo><PlugName Value="PolySynth"/></VstPluginInfo>
               </PluginDesc>
             </PluginDevice>
             <AuPluginDevice>
               <UserName Value=""/>
               <PluginDesc>
-                <AuPluginInfo><Name Value="SketchCassette II"/></AuPluginInfo>
+                <AuPluginInfo><Name Value="VintageTape"/></AuPluginInfo>
               </PluginDesc>
             </AuPluginDevice>
             <MxDeviceAudioEffect>
               <UserName Value=""/>
               <PatchRef><FileRef><Name Value="LFO.amxd"/></FileRef></PatchRef>
             </MxDeviceAudioEffect>
+            <MxDeviceMidiEffect>
+              <UserName Value=""/>
+              <PatchRef><Value><AbletonDefaultPresetRef>
+                <FileRef><Path Value="/Library/Max/Shaper.amxd"/></FileRef>
+              </AbletonDefaultPresetRef></Value></PatchRef>
+            </MxDeviceMidiEffect>
+            <AudioEffectGroupDevice>
+              <UserName Value="FX Rack"/>
+              <Branches><AudioEffectBranch><DeviceChain><Devices>
+                <PluginDevice>
+                  <UserName Value=""/>
+                  <PluginDesc>
+                    <Vst3PluginInfo>
+                      <Preset><Vst3Preset><Name Value=""/></Vst3Preset></Preset>
+                      <Name Value="ParamEQ 3"/>
+                    </Vst3PluginInfo>
+                  </PluginDesc>
+                </PluginDevice>
+              </Devices></DeviceChain></AudioEffectBranch></Branches>
+            </AudioEffectGroupDevice>
           </Devices></DeviceChain></DeviceChain>
         </MidiTrack>
       </Tracks>
@@ -233,14 +253,11 @@ def test_als_extracts_live12_vst3_vst2_au_and_m4l_device_names(tmp_path):
     als_path = _write_als(tmp_path, xml, "plugins.als")
     summary = offline.inspect_als(als_path, view="summary", refresh=True)
     assert summary["tracks"][0]["devices"] == [
-        "Ghz Vulf Compressor 3",
-        "Serum",
-        "SketchCassette II",
+        "TapeComp 3",
+        "PolySynth",
+        "VintageTape",
         "LFO",
+        "Shaper",
+        "FX Rack",
+        "ParamEQ 3",
     ]
-    from ableton_live_mcp.tools._als_parse import _load
-
-    raw, err = _load(als_path, include_notes=False, refresh=True)
-    assert err is None
-    formats = [d.get("plugin_format") for d in raw["tracks"][0]["devices"]]
-    assert formats == ["vst3", "vst2", "au", None]

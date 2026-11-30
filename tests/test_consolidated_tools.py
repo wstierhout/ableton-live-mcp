@@ -51,6 +51,8 @@ def _recorder():
             }
         if cmd == "create_midi_track":
             return {"index": 2, "name": "3-MIDI", "id": "scope:3"}
+        if cmd == "create_return_track":
+            return {"index": 2, "return_track_count": 3}
         if cmd == "get_return_tracks":
             return {"return_tracks": [{"index": 0, "name": "A-Reverb"}]}
         if cmd == "get_clip_notes":
@@ -217,6 +219,22 @@ def test_tracks_and_devices_unified_targets_and_multi_field_patch(monkeypatch):
     tracks.set_track_settings(track_type="master", volume=0.85, crossfader=0.0)
     assert calls[0][0] == "batch"
 
+    # Return track creation with immediate rename + return mixer settings
+    calls.clear()
+    tracks.create_track(kind="return", name="Tape Bus")
+    assert calls[0] == ("create_return_track", {})
+    assert calls[1] == (
+        "set_track_name",
+        {"track_index": 2, "name": "Tape Bus", "track_type": "return"},
+    )
+    calls.clear()
+    with pytest.raises(ValueError, match="track_type='return'"):
+        tracks.set_track_settings(track_index=0, track_type="return", arm=True)
+    assert calls == []
+    tracks.set_track_settings(track_index=0, track_type="return", name="A-Verb", volume=0.7)
+    assert calls[0][0] == "batch"
+    assert all(c["params"]["track_type"] == "return" for c in calls[0][1]["commands"])
+
     # Unified device parameter & enable/delete routing
     calls.clear()
     devices.get_device_parameters(0, 0, track_type="master", query="ceiling")
@@ -291,3 +309,161 @@ def test_clips_browser_keys_and_generators_consolidation(monkeypatch):
     assert "walking" in generators.generate_bass(0, 2, progression="Dm7-G7", mode="walking")
     assert "humanized" in motif.transform_clip(0, 0, op="humanize", seed=1)
     assert "additive" in motif.generate_process(0, 3, mode="additive", pitches="60 62 64")
+
+
+def test_set_device_parameter_values_batch_and_load_browser_item_device_index(monkeypatch):
+    conn, calls = _recorder()
+    monkeypatch.setattr(devices, "get_ableton_connection", lambda: conn)
+
+    # Multi-parameter patch sends a single batch call (track, return, master, rack chain)
+    res = devices.set_device_parameter(
+        0, 1, values={"Mix": "35 %", "Delay Left": "250 ms", "14": 0.5}
+    )
+    assert res["count"] == 3 and len(calls) == 1 and calls[0][0] == "batch"
+    assert [c["type"] for c in calls[0][1]["commands"]] == ["set_device_parameter"] * 3
+    assert calls[0][1]["commands"][2]["params"]["parameter"] == "14"
+
+    # Single-item values mapping skips batch wrapper and still returns results/count
+    calls.clear()
+    single = devices.set_device_parameter(0, 1, track_type="return", values={"Gain": "-3 dB"})
+    assert single["count"] == 1 and calls == [
+        (
+            "set_return_device_parameter",
+            {"return_index": 0, "device_index": 1, "parameter": "Gain", "value": "-3 dB"},
+        )
+    ]
+
+    # Master + chain batching
+    calls.clear()
+    devices.set_device_parameter(
+        0, 0, track_type="master", values={"Ceiling": "-1 dB", "Gain": 0.5}
+    )
+    assert calls[0][0] == "batch"
+    assert [c["type"] for c in calls[0][1]["commands"]] == ["set_master_device_parameter"] * 2
+
+    calls.clear()
+    devices.set_device_parameter(
+        2, 0, chain_index=0, chain_device_index=1, values={"Cutoff": "500 Hz", "Res": 0.2}
+    )
+    assert calls[0][0] == "batch"
+    assert [c["type"] for c in calls[0][1]["commands"]] == ["set_chain_device_parameter"] * 2
+
+    # Validation errors fail before sending anything
+    calls.clear()
+    for bad_kwargs in (
+        {"parameter": "Mix"},
+        {"value": 0.5},
+        {"parameter": "Mix", "value": 0.5, "values": {"Mix": 0.5}},
+        {"values": {}},
+        {"values": {f"p{i}": 0.1 for i in range(129)}},
+        {"values": {"  ": 0.5}},
+        {"values": {"Mix": float("nan")}},
+        {"values": {"Mix": True}},
+        {"track_type": "return", "chain_index": 0, "chain_device_index": 0, "values": {"Mix": 0.5}},
+    ):
+        with pytest.raises(ValueError):
+            devices.set_device_parameter(0, 0, **bad_kwargs)
+    assert calls == []
+
+    # load_browser_item forwards optional device_index on all track types
+    calls.clear()
+    devices.load_browser_item("plugin:one", track_index=1, device_index=0)
+    devices.load_browser_item("plugin:two", track_index=0, track_type="return", device_index=1)
+    devices.load_browser_item("plugin:three", track_type="master", device_index=-1)
+    assert calls == [
+        ("load_browser_item", {"track_index": 1, "item_uri": "plugin:one", "device_index": 0}),
+        ("load_device_to_return", {"return_index": 0, "item_uri": "plugin:two", "device_index": 1}),
+        ("load_device_to_master", {"item_uri": "plugin:three", "device_index": -1}),
+    ]
+
+
+def test_qa_polish_notation_oob_simpler_chain_and_inspect_als_filter(monkeypatch):
+    from ableton_live_mcp.tools import offline
+
+    conn, calls = _recorder()
+    monkeypatch.setattr(clips, "get_ableton_connection", lambda: conn)
+    monkeypatch.setattr(devices, "get_ableton_connection", lambda: conn)
+
+    # write_clip_notation warns when explicit length clips trailing notes
+    oob = clips.write_clip_notation(0, 0, "1|1 C3 d1\n2|1 E3 d1", length=4.0)
+    assert oob["out_of_bounds_count"] == 1
+    assert "warning" in oob
+
+    # Simpler tools forward optional chain_index + chain_device_index
+    calls.clear()
+    devices.set_simpler_playback_mode(0, 0, 1, chain_index=0, chain_device_index=0)
+    devices.replace_simpler_sample(0, 0, "/tmp/kick.wav", chain_index=0, chain_device_index=0)
+    assert calls == [
+        (
+            "set_simpler_playback_mode",
+            {
+                "track_index": 0,
+                "device_index": 0,
+                "mode": 1,
+                "chain_index": 0,
+                "chain_device_index": 0,
+            },
+        ),
+        (
+            "replace_simpler_sample",
+            {
+                "track_index": 0,
+                "device_index": 0,
+                "path": "/tmp/kick.wav",
+                "chain_index": 0,
+                "chain_device_index": 0,
+            },
+        ),
+    ]
+
+    # inspect_als honors track_index filtering on view="tracks" and view="details"
+    fake_data = {
+        "path": "/tmp/test.als",
+        "creator": "Ableton Live 12.4.16",
+        "minor_version": "12.0",
+        "tempo": 120.0,
+        "time_signature": "4/4",
+        "scenes": [],
+        "locators": [],
+        "tracks": [
+            {
+                "index": 0,
+                "kind": "midi",
+                "name": "Keys",
+                "muted": False,
+                "soloed": False,
+                "devices": [],
+                "clips": [],
+                "note_count": 0,
+                "volume": 0.85,
+                "pan": 0.0,
+                "automation_lanes": 0,
+            },
+            {
+                "index": 1,
+                "kind": "midi",
+                "name": "Bass",
+                "muted": False,
+                "soloed": False,
+                "devices": [],
+                "clips": [],
+                "note_count": 0,
+                "volume": 0.7,
+                "pan": 0.0,
+                "automation_lanes": 1,
+            },
+        ],
+    }
+    monkeypatch.setattr(offline, "_load", lambda *a, **kw: (fake_data, None))
+    details = offline.inspect_als("/tmp/test.als", view="details", track_index=1)
+    assert [t["name"] for t in details["tracks"]] == ["Bass"]
+    tracks_view = offline.inspect_als("/tmp/test.als", view="tracks", track_index=0)
+    assert [t["name"] for t in tracks_view["tracks"]] == ["Keys"]
+    with pytest.raises(ValueError, match="No track at index 9"):
+        offline.inspect_als("/tmp/test.als", view="details", track_index=9)
+
+    # describe_device KB matches Live 12 real parameter names
+    eq = device_kb.describe_device("EQ Eight")
+    assert any(p["name"] == "1 Q A" for p in eq["params"])
+    util = device_kb.describe_device("Utility")
+    assert any(p["name"] == "Output" for p in util["params"])

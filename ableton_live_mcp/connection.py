@@ -10,6 +10,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from . import __version__
 from .cancellation import READ_COMMANDS, ToolCancelled, check_command_cancelled, command_will_send
 
 ABLETON_HOST = os.environ.get("ABLETON_HOST", "localhost")
@@ -19,6 +20,7 @@ except ValueError:
     raise RuntimeError(
         f"ABLETON_PORT must be an integer, got {os.environ.get('ABLETON_PORT')!r}"
     ) from None
+UVX_COMMAND = f"uvx mcp-server-ableton-live@{__version__}"
 
 logger = logging.getLogger("AbletonMCPServer")
 
@@ -156,11 +158,12 @@ class AbletonConnection:
                 )
             raise AbletonCommandError(
                 f"The installed bridge does not support {capability}. "
-                "Run `mcp-server-ableton-live install` "
-                "and reload AbletonMCP in Live. Existing read-only tools remain available.",
+                f"Run `{UVX_COMMAND} install` and restart Ableton Live. "
+                "Existing read-only tools remain available.",
                 {
                     "required_capability": capability,
                     "bridge_version": info.get("bridge_version"),
+                    "may_have_applied": False,
                 },
             )
 
@@ -194,8 +197,8 @@ class AbletonConnection:
         ):
             raise AbletonCommandError(
                 "The installed bridge cannot safely execute 2.0 edits. "
-                "Run `mcp-server-ableton-live install`, restart Live or reload AbletonMCP, "
-                "then run `mcp-server-ableton-live doctor`. "
+                f"Run `{UVX_COMMAND} install`, restart Ableton Live, "
+                f"then run `{UVX_COMMAND} doctor --json`. "
                 "Existing read-only tools remain available. No edit was sent.",
                 {
                     "operation_id": operation_id,
