@@ -1,0 +1,39 @@
+name: Bug report
+description: Report a bug in Ableton Live MCP Server or the Ableton Remote Script
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe what went wrong and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Tool calls, prompts, or Ableton set state that trigger the issue.
+    validations:
+      required: true
+  - type: input
+    id: live_version
+    attributes:
+      label: Ableton Live version & OS
+      placeholder: "e.g. Ableton Live 12.4.16 on macOS 15 (Apple Silicon)"
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: MCP client
+      placeholder: "e.g. Claude Code, Claude Desktop, Codex, Cursor"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`doctor --json` output"
+      description: Run `uvx mcp-server-ableton-live doctor --json` and paste the output (remove any file paths you prefer not to share).
+      render: json

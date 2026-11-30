@@ -6,6 +6,8 @@ domain covers the basic, advanced, and motif generators). Both the module loader
 so adding a module means editing one place and the two stay in sync.
 """
 
+import os
+
 # group -> the tool modules that implement it.
 GROUP_MODULES = {
     "session": ["session"],
@@ -22,17 +24,35 @@ GROUP_MODULES = {
     "prompts": ["prompts"],
 }
 
+_requested = os.environ.get("ABLETON_TOOLSETS", "").strip()
+ENABLED_GROUPS = (
+    list(dict.fromkeys(g.strip() for g in _requested.split(",") if g.strip()))
+    if _requested and _requested.lower() != "all"
+    else list(GROUP_MODULES)
+)
+_unknown = [g for g in ENABLED_GROUPS if g not in GROUP_MODULES]
+if _unknown:
+    raise ValueError(
+        f"Unknown ABLETON_TOOLSETS: {_unknown}. Valid groups: "
+        f"{[g for g in GROUP_MODULES if g != 'prompts']}"
+    )
+if "prompts" not in ENABLED_GROUPS:
+    ENABLED_GROUPS.append("prompts")
+ENABLED_MODULES = tuple(
+    dict.fromkeys(module for group in ENABLED_GROUPS for module in GROUP_MODULES[group])
+)
+
 # group -> one-line summary for agent orientation (describe_capabilities).
 GROUP_DESCRIPTIONS = {
-    "session": "transport, tempo, tap tempo, groove/swing, scenes, locators, record modes, song scale and tuning, Ableton Link, one-call snapshot",
-    "tracks": "create/delete MIDI/audio/return tracks, delete devices, take lanes, group fold, volume/pan/mute/solo/arm/sends, routing, meters, crossfader",
-    "clips": "create clips, write/edit MIDI notes (probability), quantize with strength, groove, loop, warp, pitch/gain",
-    "devices": "browse/search and load devices onto any track incl Master and Returns, read/set any param, sidechain routing, rack macro variations, Simpler slicing, per-pad drum control, device knowledge base",
-    "browser": "navigate the browser, load, and preview samples and presets",
-    "arrangement": "place/read/delete arrangement clips, write clip automation",
-    "generators": "drum patterns, euclidean rhythms, chord progressions, jazz voicings, voice-leading melodies, walking bass, genre progressions, humanize, motif transforms, minimalist processes, session setup",
-    "audio": "record a section to a WAV without the export dialog",
-    "analysis": "labelled mix heuristics, bounded local audio measurements, key/scale detection, session diff, and a toolset map",
-    "offline": "parse, diff, lint, and detect key in saved .als files, and parse .adg/.adv racks, all with Live closed",
-    "recipes": "scaffold a genre starter (lofi, house) in one call",
+    "session": "transport (confirmed play/stop/seek/jump/views), set_session_settings (tempo, meter, confirmed loop, scale, metronome, groove/swing, record, Link, crossfader), scenes (manage_scene/delete_scene), locators, history (undo/redo), batch_commands, save_set, one-call snapshot",
+    "tracks": "get_track_info (track/return/master + routing/meters/group), create_track (midi/audio/return/take_lane), duplicate_track, set_track_settings (multi-field mixer/sends/routing/fold/color patch), delete_track (track/return), delete_device (track/return/master)",
+    "clips": "create_clip (MIDI or audio_path), compact bar|beat MIDI notation (write_clip_notation/read_clip_notation), edit_notes (add/remove/replace), set_clip_settings (name/color/loop/warp/pitch/meter/groove patch), clip_playback (fire/stop), clip_operation (quantize/duplicate/crop), delete_clip",
+    "devices": "insert_device (native Live 12.3+ by name), move_device, insert_rack_chain, load_browser_item (track/return/master + optional device_index), unified get_device_parameters & set_device_parameter (track/return/master + nested rack chains, query= filter, batch values={...} patch, display units), set_device_enabled, get_rack_info (chains & drum pads), set_drum_pad, rack_variation, Simpler mode/sample, sidechain routing, VST/AU plugins (get_plugin_info/set_plugin_state), describe_device KB",
+    "browser": "cached search_browser (with refresh), browse_library (tree or folder path), preview_browser (start/stop), load_drum_kit",
+    "arrangement": "get_arrangement_clips, duplicate_to_arrangement, delete_arrangement_clip, write_automation, read_automation, clear_automation",
+    "generators": "generate_drums (pattern/groove/euclidean/grid), generate_chords (voiced/basic/genre), generate_bass (pattern/walking), generate_melody, transform_clip (transpose/invert/retrograde/augment/humanize), generate_process (phase/additive), setup_session",
+    "audio": "record_section to WAV via Resampling without the Export dialog (auto-pauses/restores wrapping loops)",
+    "analysis": "AI Ears local audio analysis: analyze_audio_file (BS.1770-4 LUFS, 4x true peak, 7-band spectrum, stereo image, start_seconds slicing), compare_audio_files (section-aligned A/B deltas), visualize_audio_file (inline spectrogram + waveform PNG), detect_key (session/track/clip/als), analyze_mix, session_diff, describe_capabilities",
+    "offline": "inspect_als (summary/tracks/details/midi/unfinished), als_diff, and inspect_adg (summary/analyze/edition), all with Live closed",
+    "recipes": "list_recipes and apply_recipe to scaffold a genre starter in one call",
 }

@@ -1,7 +1,7 @@
 [project]
 name = "mcp-server-ableton-live"
-version = "1.8.1"
-description = "Control Ableton Live 11/12 with 156 typed MCP tools for MIDI, devices, arrangement, mixing, automation, and offline .als analysis"
+version = "2.0.0"
+description = "Control Ableton Live with 73 consolidated, typed MCP tools for MIDI, devices, arrangement, mixing, AI Ears audio analysis, and offline .als inspection"
 readme = "README.md"
 requires-python = ">=3.10"
 keywords = [
@@ -55,11 +55,20 @@ ableton-mcp = "ableton_live_mcp.server:main"
 mcp-server-ableton-live = "ableton_live_mcp.server:main"
 
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools==84.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["ableton_live_mcp", "ableton_live_mcp.tools", "ableton_live_mcp.remote_script"]
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "setup.py" },
+    { file = "MANIFEST.in" },
+    { file = "ableton_live_mcp/_audio_native.c" },
+    { env = "ABLETON_MCP_PURE_PYTHON" },
+]
 
 [project.urls]
 "Homepage" = "https://abletonmcp.com"

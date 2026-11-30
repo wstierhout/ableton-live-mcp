@@ -1,0 +1,59 @@
+name: Native audio wheels
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # tags/v5
+        with:
+          persist-credentials: false
+      - name: Build and test platform wheels
+        uses: pypa/cibuildwheel@e090b81e30c4d855ea63bf4b6e59204c09a101ae # tags/v4.2.1
+        env:
+          CIBW_BUILD: "cp310-* cp311-* cp312-* cp313-* cp314-*"
+          CIBW_SKIP: "*-musllinux* *-win32 *-manylinux_i686"
+          CIBW_ARCHS: auto64
+          CIBW_TEST_REQUIRES: pytest==9.1.1
+          CIBW_TEST_COMMAND: >-
+            python -c "import ableton_live_mcp._audio_native" &&
+            python -m pytest --import-mode=importlib {project}/tests -q
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # tags/v4
+        with:
+          name: ableton-wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+
+  portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # tags/v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          python-version: "3.13"
+      - name: Build compiler-free fallback wheel
+        run: uv build --wheel --out-dir wheelhouse
+        env:
+          ABLETON_MCP_PURE_PYTHON: "1"
+      - name: Test installed fallback, outside editable imports
+        run: |
+          uv venv .wheel-test --python 3.13
+          uv pip install --python .wheel-test/bin/python wheelhouse/*-py3-none-any.whl pytest==9.1.1
+          .wheel-test/bin/python -I -c "from ableton_live_mcp.audio_stats import NATIVE_AUDIO; assert not NATIVE_AUDIO"
+          TEST_ROOT="$PWD"
+          cd "$RUNNER_TEMP"
+          "$TEST_ROOT/.wheel-test/bin/python" -I -m pytest --import-mode=importlib "$TEST_ROOT/tests" -q
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # tags/v4
+        with:
+          name: ableton-wheels-python
+          path: wheelhouse/*-py3-none-any.whl

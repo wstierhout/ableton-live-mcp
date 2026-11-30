@@ -5,28 +5,65 @@ on:
     types: [published]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
+  wheels:
+    uses: ./.github/workflows/wheels.yml
+
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # tags/v5
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+      - name: Verify release tag matches pyproject version
+        run: |
+          VERSION=$(grep -m1 '^version' pyproject.toml | cut -d'"' -f2)
+          if [ "$RELEASE_REF" != "refs/tags/v$VERSION" ]; then
+            echo "Expected refs/tags/v$VERSION, got $RELEASE_REF"; exit 1
+          fi
+        env:
+          RELEASE_REF: ${{ github.ref }}
       - run: uv run --frozen --extra dev ruff check .
       - run: uv run --frozen --extra dev ruff format --check .
       - run: python3 -m py_compile ableton_live_mcp/remote_script/__init__.py
-      - run: uv run --frozen --extra dev pytest -q
+      - run: uv run --frozen --extra dev pytest --import-mode=importlib -q
+      - run: uv run --frozen python scripts/export_tool_catalog.py --check
+
+  sdist:
+    needs: [test, wheels]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # tags/v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+      - run: uv build --sdist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # tags/v4
+        with:
+          name: ableton-sdist
+          path: dist/*.tar.gz
 
   publish:
-    needs: test
+    needs: [test, wheels, sdist]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       id-token: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
-      - run: uv build
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # tags/v4
+        with:
+          name: ableton-sdist
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # tags/v4
+        with:
+          pattern: ableton-wheels-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # heads/release/v1
 
   registry:
     needs: publish
@@ -35,7 +72,9 @@ jobs:
       id-token: write   # OIDC auth to the MCP Registry
       contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # tags/v5
+        with:
+          persist-credentials: false
       - name: Wait for the version to appear on PyPI
         run: |
           VERSION=$(grep -m1 '^version' pyproject.toml | cut -d'"' -f2)
@@ -48,7 +87,9 @@ jobs:
           echo "PyPI did not publish $VERSION in time"; exit 1
       - name: Install mcp-publisher
         run: |
-          curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
+          curl --fail --location --output mcp-publisher.tar.gz "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.7/mcp-publisher_linux_amd64.tar.gz"
+          printf '%s  %s\n' "00b21004149a4ce66f0782508ae4a2bce67d1bea395a8da0bd8028159fb59579" "mcp-publisher.tar.gz" | sha256sum --check -
+          tar -xzf mcp-publisher.tar.gz mcp-publisher
       - name: Authenticate to the MCP Registry (GitHub OIDC)
         run: ./mcp-publisher login github-oidc
       - name: Publish to the MCP Registry

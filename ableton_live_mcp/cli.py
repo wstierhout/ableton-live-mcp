@@ -7,13 +7,37 @@ import os
 import platform
 import socket
 import tempfile
+import time
 from importlib import resources
 from pathlib import Path
 
 from . import __version__
-from .connection import ABLETON_HOST, ABLETON_PORT
+from .connection import ABLETON_HOST, ABLETON_PORT, UVX_COMMAND
 
 SCRIPT_FOLDER = "AbletonMCP"
+
+# Exact LF-normalized SHA-256 digests of unmodified 1.x Remote Scripts shipped by
+# this project. Matching files upgrade in place (with a .bak backup) without
+# needing --replace; modified or third-party scripts still require --replace.
+_KNOWN_PREVIOUS_SCRIPT_HASHES = {
+    "43c56bfe6e1be675546a8e2a2afb47bb89f2f890f2e59931c0fc6307ad0a3f56": "1.8.1",
+    "093fea4fc3d354239ba8f721ac5e240272e549a708d0026951dd44fac07424cf": "1.8.0",
+    "5c69a51ef5916588820275f16d8f8c6f5746ff23b3ae19c7716c85d1e3ae0ffb": "1.7.2/1.7.3",
+    "0b7092d3229d776d66bd2148b5ed3505791322ea32a732dd9a18e7fa95e07d9b": "1.7.0/1.7.1",
+    "811f83992242730cdd4f56fc5592fd42a8eb59f14204e82174d60645912e24f7": "1.6.0",
+    "69cc2bef1a7c746ec240f1f5e629dbea41813686d9c78a2b15994bbb7cd6fc81": "1.5.0",
+    "97f97652813b6922e9abc1b251fa76df3a3f7a953eba010b97f966d0927cd7a8": "1.4.0",
+    "729ae75b6e214487af370b666f75c9a16d65906e4e3fbd7ed3ca7c86f24c1de3": "1.3.0",
+    "163b193c2e69c582a3754a278554b6ec82abdd524a54e746b2f3afd80f1263b8": "1.1.1/1.2.0",
+    "92798463bc8666455529921fdd782e35c6a930b8036b403d609048d75032a56d": "1.1.0",
+    "90d9a758a06981ad8e27e747102abd004b0b9db71d3a730677b16f67b222df5f": "1.0.x",
+}
+
+
+def _known_previous_version(data):
+    """Return the release label if *data* is an unmodified official 1.x script."""
+    digest = hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+    return _KNOWN_PREVIOUS_SCRIPT_HASHES.get(digest)
 
 
 def _remote_scripts_dir(user_library=None):
@@ -52,17 +76,19 @@ def install(user_library=None, replace=False):
             "install --user-library '/path/to/User Library'."
         )
     source = _remote_script_source()
-    if dest.exists() and dest.read_bytes() == source:
+    existing = dest.read_bytes() if dest.exists() else None
+    if existing == source:
         print(f"Remote Script already matches {__version__}: {dest}")
         return 0
-    if dest.exists() and not replace:
+    previous_version = _known_previous_version(existing) if existing is not None else None
+    if existing is not None and not replace and previous_version is None:
         raise ValueError(
             f"A different Remote Script exists at {dest}. It may belong to "
             "another Ableton MCP. Review it, then use install --replace to "
             "back up and replace it. Do not enable two bridges on the same port."
         )
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
+    if existing is not None:
         print(f"Recovery copy: {_backup(dest)}")
     temporary = None
     try:
@@ -74,11 +100,18 @@ def install(user_library=None, replace=False):
     finally:
         if temporary and temporary.exists():
             temporary.unlink()
-    print(
-        f"Installed {__version__}: {dest}\nRestart Live. Select AbletonMCP in Settings > "
-        "Tempo & MIDI > MIDI > Control Surface, Input/Output None. "
-        "Older Live versions: Link, Tempo & MIDI or Link/MIDI > MIDI. Then run doctor."
-    )
+    if previous_version is not None:
+        print(
+            f"Upgraded {previous_version} -> {__version__}: {dest}\n"
+            f"Restart Ableton Live to activate {__version__} "
+            "(your AbletonMCP Control Surface setting stays intact). Then run doctor."
+        )
+    else:
+        print(
+            f"Installed {__version__}: {dest}\nRestart Live. Select AbletonMCP in Settings > "
+            "Tempo & MIDI > MIDI > Control Surface, Input/Output None. "
+            "Older Live versions: Link, Tempo & MIDI or Link/MIDI > MIDI. Then run doctor."
+        )
     return 0
 
 
@@ -101,9 +134,14 @@ def uninstall(user_library=None):
 def _probe():
     with socket.create_connection((ABLETON_HOST, ABLETON_PORT), timeout=3) as connection:
         connection.settimeout(15)
+        deadline = time.monotonic() + 15
         connection.sendall(b'{"type":"get_session_info","params":{}}')
         data = bytearray()
         while len(data) < 1024 * 1024:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Bridge diagnostic deadline exceeded")
+            connection.settimeout(remaining)
             chunk = connection.recv(8192)
             if not chunk:
                 break
@@ -124,12 +162,12 @@ def _probe():
 def doctor(user_library=None, json_output=False):
     dest = _target(user_library)
     source = _remote_script_source()
-    installed = dest.is_file()
+    existing = dest.read_bytes() if dest.is_file() else None
     report = {
         "package_version": __version__,
         "script_path": str(dest),
-        "script_installed": installed,
-        "script_matches_package": installed and dest.read_bytes() == source,
+        "script_installed": existing is not None,
+        "script_matches_package": existing == source,
         "expected_sha256": hashlib.sha256(source).hexdigest(),
         "host": ABLETON_HOST,
         "port": ABLETON_PORT,
@@ -138,11 +176,25 @@ def doctor(user_library=None, json_output=False):
     }
     try:
         live = _probe()
+        running_matches = (
+            live.get("bridge_version") == __version__
+            and live.get("bridge_protocol", 1) >= 2
+            and live.get("bridge_sha256") == report["expected_sha256"]
+        )
         report.update(
             reachable=True,
             live_version=live.get("live_version"),
             running_script_version=live.get("bridge_version"),
-            running_script_matches=live.get("bridge_version") == __version__,
+            running_script_sha256=live.get("bridge_sha256"),
+            running_script_matches=running_matches,
+            running_script_origin=(
+                "mcp-server-ableton-live"
+                if live.get("bridge_version")
+                else "unknown_or_other_project"
+            ),
+            bridge_protocol=live.get("bridge_protocol", 1),
+            capabilities=live.get("capabilities", []),
+            bridge_update_required=live.get("bridge_protocol", 1) < 2,
         )
     except (OSError, ValueError) as exc:
         report["error"] = str(exc)
@@ -154,7 +206,7 @@ def doctor(user_library=None, json_output=False):
     if json_output:
         print(json.dumps(report, indent=2))
     else:
-        print(f"ableton-live-mcp {__version__} setup check\nScript: {dest}")
+        print(f"mcp-server-ableton-live {__version__} setup check\nScript: {dest}")
         for key in (
             "script_installed",
             "script_matches_package",
@@ -162,19 +214,50 @@ def doctor(user_library=None, json_output=False):
             "running_script_matches",
         ):
             print(f"  [{'ok' if report[key] else 'x '}] {key.replace('_', ' ')}")
-        print(
-            "All good."
-            if report["ok"]
-            else "Check the User Library path, install the matching script (review --replace), "
-            "restart Live, select AbletonMCP and dismiss modal dialogs. "
-            "An older/different bridge cannot pass the running-version check."
-        )
+        if report["reachable"]:
+            running_ver = report.get("running_script_version") or "unknown"
+            proto = report.get("bridge_protocol", 1)
+            live_ver = report.get("live_version")
+            live_suffix = f", Live {live_ver}" if live_ver else ""
+            print(f"  Running bridge: {running_ver} (protocol {proto}{live_suffix})")
+        if report["ok"]:
+            print("All good.")
+        elif existing is not None and not report["script_matches_package"]:
+            known_old = _known_previous_version(existing)
+            if known_old is not None:
+                prefix, flag = f"Installed Remote Script is {known_old}. Run", ""
+            else:
+                prefix, flag = (
+                    f"Installed Remote Script does not match {__version__}. Review it, then run",
+                    " --replace",
+                )
+            print(f"{prefix} `{UVX_COMMAND} install{flag}`, restart Live, and rerun doctor.")
+        elif report["script_matches_package"] and report["reachable"]:
+            running_ver = report.get("running_script_version")
+            if running_ver:
+                print(
+                    f"Installed {__version__} on disk, but Live is still running {running_ver}. "
+                    f"Restart Ableton Live to load {__version__}, then rerun doctor."
+                )
+            else:
+                print(
+                    f"Installed {__version__} on disk, but Live is running an older or other "
+                    f"bridge. Restart Ableton Live to load {__version__} and confirm no other "
+                    "Control Surface uses this port, then rerun doctor."
+                )
+        else:
+            print(
+                "Check the User Library path, install the matching script (review --replace), "
+                "restart Live, select AbletonMCP and dismiss modal dialogs. "
+                "A script from another project or older release cannot pass the "
+                "running-version check."
+            )
     return 0 if report["ok"] else 1
 
 
 def run(argv):
     parser = argparse.ArgumentParser(
-        prog="ableton-live-mcp", description="Run without arguments as an MCP stdio server."
+        prog="mcp-server-ableton-live", description="Run without arguments as an MCP stdio server."
     )
     parser.add_argument("--version", "-V", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)

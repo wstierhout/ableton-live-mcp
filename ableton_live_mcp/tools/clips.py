@@ -1,20 +1,25 @@
-"""Clip creation, MIDI notes, quantize, grooves, and clip properties."""
+"""Clip creation, MIDI notation/notes, playback, properties, and structural operations."""
 
-import json
+from typing import Annotated, Literal
 
-from mcp.server.fastmcp import Context
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from ..app import mcp
 from ..connection import get_ableton_connection
+from ._notation import format_notation, parse_notation
 from ._util import (
     ClipIndex,
     ColorIndex,
-    DisplayName,
     OptionalClipBeat,
+    OptionalDisplayName,
     OptionalToggleState,
+    TimeSignatureDenominator,
+    TimeSignatureNumerator,
     TrackIndex,
     params,
+    run_settings_commands,
+    write_midi_clip,
 )
 
 # Quantize grids, mirroring the Remote Script's _Q_BASE keys (sync-tested in
@@ -30,236 +35,177 @@ VALID_GRIDS = (
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def create_clip(ctx: Context, track_index: int, clip_index: int, length: float = 4.0) -> str:
-    """Create an empty MIDI clip in a Session slot. Fails if the slot already has
-    a clip (pick another clip_index or delete_clip first) or the track is an
-    audio track. length is in beats (4.0 = one 4/4 bar).
-    Typical chain: create_clip -> add_notes_to_clip -> fire_clip or
-    duplicate_to_arrangement.
-    """
-    ableton = get_ableton_connection()
-    ableton.send_command(
+def create_clip(
+    track_index: TrackIndex,
+    clip_index: ClipIndex,
+    length: Annotated[
+        float, Field(gt=0, description="MIDI clip length in beats (4.0 = one 4/4 bar).")
+    ] = 4.0,
+    audio_path: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Absolute path to an audio file (.wav, etc.) to import into an audio track slot "
+                "(Live 12.0.5+). Omit to create an empty MIDI clip."
+            )
+        ),
+    ] = None,
+) -> dict:
+    """Create an empty MIDI clip, or import an audio file when `audio_path` is provided.
+
+    Fails if the slot already has a clip. Tip: write_clip_notation creates/resizes
+    a MIDI clip automatically in one call."""
+    conn = get_ableton_connection()
+    if audio_path is not None:
+        return conn.send_command(
+            "create_audio_clip",
+            {"track_index": track_index, "clip_index": clip_index, "path": audio_path},
+        )
+    return conn.send_command(
         "create_clip", {"track_index": track_index, "clip_index": clip_index, "length": length}
     )
-    return f"Created new clip at track {track_index}, slot {clip_index} with length {length} beats"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def create_audio_clip(ctx: Context, track_index: int, clip_index: int, path: str) -> str:
-    """
-    Create a new audio clip in an audio track's clip slot by importing a file.
-
-    Requires Ableton Live 12.0.5 or newer - the underlying
-    ClipSlot.create_audio_clip Live API was introduced in 12.0.5 and is not
-    available in earlier 12.0.x releases.
-
-    Parameters:
-    - track_index: The index of the audio track to create the clip in
-    - clip_index: The index of the clip slot to create the clip in
-    - path: Absolute path to a supported audio file (e.g. a .wav). The target
-      track must be an audio track and the clip slot must be empty.
-    """
-    ableton = get_ableton_connection()
-    result = ableton.send_command(
-        "create_audio_clip",
-        {"track_index": track_index, "clip_index": clip_index, "path": path},
-    )
-    return f"Created audio clip '{result.get('name', 'clip')}' at track {track_index}, slot {clip_index} (length {result.get('length', '?')} beats)"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
-def add_notes_to_clip(
-    ctx: Context, track_index: int, clip_index: int, notes: list[dict[str, int | float | bool]]
-) -> str:
-    """REPLACES the clip's entire note content with the given notes. Use edit_notes
-    to add or remove a subset without touching the rest.
-
-    notes: list of {"pitch": 0-127 (60 = C3 in Live's naming), "start_time": beats
-    from clip start (float), "duration": beats, "velocity": 1-127, "mute": bool}.
-    Precondition: the clip must exist (create_clip first).
-    """
-    ableton = get_ableton_connection()
-    ableton.send_command(
-        "add_notes_to_clip",
-        {"track_index": track_index, "clip_index": clip_index, "notes": notes},
-    )
-    return f"Added {len(notes)} notes to clip at track {track_index}, slot {clip_index}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
-def set_clip_name(
-    ctx: Context, track_index: TrackIndex, clip_index: ClipIndex, name: DisplayName
-) -> str:
-    """Rename an existing Session-view clip without changing its notes or audio.
-
-    The slot must contain a clip. Use this for the clip label; use set_track_name
-    for the track label. Repeating the same name has no additional effect.
-    """
-    ableton = get_ableton_connection()
-    ableton.send_command(
-        "set_clip_name", {"track_index": track_index, "clip_index": clip_index, "name": name}
-    )
-    return f"Renamed clip at track {track_index}, slot {clip_index} to '{name}'"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False))
-def fire_clip(ctx: Context, track_index: TrackIndex, clip_index: ClipIndex) -> str:
-    """Launch one existing Session-view clip using Live's launch quantization.
-
-    The slot must contain a clip. Launching it takes Session control of that
-    track and replaces any other playing Session clip on the same track; firing
-    an already-playing clip may retrigger it according to its launch settings.
-    Use fire_scene to launch a whole row, or continue_playing for transport only.
-    """
-    ableton = get_ableton_connection()
-    ableton.send_command("fire_clip", {"track_index": track_index, "clip_index": clip_index})
-    return f"Started playing clip at track {track_index}, slot {clip_index}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def stop_clip(ctx: Context, track_index: int, clip_index: int) -> str:
-    """
-    Stop playing a clip.
-
-    Parameters:
-    - track_index: The index of the track containing the clip
-    - clip_index: The index of the clip slot containing the clip
-    """
-    ableton = get_ableton_connection()
-    ableton.send_command("stop_clip", {"track_index": track_index, "clip_index": clip_index})
-    return f"Stopped clip at track {track_index}, slot {clip_index}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
-def delete_clip(ctx: Context, track_index: TrackIndex, clip_index: ClipIndex) -> str:
-    """Delete the existing Session-view clip in a slot, including its content.
-
-    This leaves the slot empty and does not shift other slot indices. It fails
-    for an empty slot. Use stop_clip if the intent is only to stop playback;
-    use undo immediately if the deletion was accidental.
-    """
-    get_ableton_connection().send_command(
-        "delete_clip", {"track_index": track_index, "clip_index": clip_index}
-    )
-    return f"Deleted clip at track {track_index}, slot {clip_index}"
-
-
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True))
-def get_clip_notes(ctx: Context, track_index: TrackIndex, clip_index: ClipIndex) -> str:
-    """Return every MIDI note in an existing Session-view MIDI clip.
-
-    Each note includes pitch, start time, duration, velocity, and mute state;
-    newer Live versions may add expression fields. This is read-only and fails
-    for an empty slot or audio clip. Use get_clip_info for clip properties.
-    """
-    result = get_ableton_connection().send_command(
-        "get_clip_notes", {"track_index": track_index, "clip_index": clip_index}
-    )
-    return json.dumps(result, indent=2)
-
-
-# ── Grooves, quantize, audio clips, returns, automation, and clip ops ──
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def get_grooves(ctx: Context) -> str:
-    """List grooves in the Groove Pool (index + name) and the global groove amount."""
-    return json.dumps(get_ableton_connection().send_command("get_grooves"), indent=2)
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def set_clip_groove(
-    ctx: Context, track_index: int, clip_index: int, groove_index: int | None = None
-) -> str:
-    """Attach a Groove Pool groove to a clip by index (swing/timing feel). Pass no groove_index to clear."""
-    p = {"track_index": track_index, "clip_index": clip_index}
-    if groove_index is not None:
-        p["groove_index"] = groove_index
-    r = get_ableton_connection().send_command("set_clip_groove", p)
-    return f"Clip groove: {r.get('groove')}"
-
-
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def quantize_clip(
-    ctx: Context, track_index: int, clip_index: int, grid: str = "sixteenth", amount: float = 1.0
-) -> str:
-    """Quantize a MIDI clip. grid: quarter/eighth/eighth_triplet/sixteenth/sixteenth_triplet/thirtysecond.
-    amount 0.0-1.0 (use <1.0 to humanize toward the grid without full snap)."""
-    if grid not in VALID_GRIDS:
-        raise ValueError(f"Unknown grid '{grid}'. Valid: {', '.join(VALID_GRIDS)}")
-    get_ableton_connection().send_command(
-        "quantize_clip",
-        {"track_index": track_index, "clip_index": clip_index, "grid": grid, "amount": amount},
+def get_clip_info(track_index: TrackIndex, clip_index: ClipIndex) -> dict:
+    """Full Session clip state: loop points, markers, playing position, per-clip time
+    signature; for audio clips also file path, gain display, and warp markers."""
+    return get_ableton_connection().send_command(
+        "get_clip_info", {"track_index": track_index, "clip_index": clip_index}
     )
-    return f"Quantized to {grid} at {amount}"
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def set_clip_audio(
-    ctx: Context,
-    track_index: int,
-    clip_index: int,
-    gain: float | None = None,
-    pitch_coarse: int | None = None,
-    pitch_fine: float | None = None,
-    warping: bool | None = None,
-    warp_mode: int | None = None,
-) -> str:
-    """Set audio-clip properties. gain 0-1, pitch_coarse semitones (-48..48), pitch_fine cents,
-    warping on/off, warp_mode 0=Beats 1=Tones 2=Texture 3=Re-Pitch 4=Complex 6=Complex Pro."""
-    opts = params(
-        gain=gain,
-        pitch_coarse=pitch_coarse,
-        pitch_fine=pitch_fine,
-        warping=warping,
-        warp_mode=warp_mode,
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True))
+def get_clip_notes(track_index: TrackIndex, clip_index: ClipIndex) -> dict:
+    """Return every raw MIDI note dict in a Session clip (up to 32,000; larger clips fail).
+
+    Prefer read_clip_notation for compact human/LLM-readable bar|beat notation."""
+    return get_ableton_connection().send_command(
+        "get_clip_notes", {"track_index": track_index, "clip_index": clip_index}
     )
-    if not opts:
-        raise ValueError("Provide at least one property to set")
-    r = get_ableton_connection().send_command(
-        "set_clip_audio", {"track_index": track_index, "clip_index": clip_index, **opts}
-    )
-    return f"Applied: {json.dumps(r)}"
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
-def set_clip_loop(
-    ctx: Context,
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True))
+def read_clip_notation(
     track_index: TrackIndex,
     clip_index: ClipIndex,
-    start: OptionalClipBeat = None,
-    end: OptionalClipBeat = None,
-    start_marker: OptionalClipBeat = None,
-    looping: OptionalToggleState = None,
-) -> str:
-    """Update selected loop and launch markers on one existing Session clip.
-
-    Provide at least one optional field; omitted fields stay unchanged. `start`
-    and `end` are loop-brace positions in clip-relative beats and end must be
-    after start. `start_marker` controls where non-looped launch begins;
-    `looping` enables or disables repetition. Use set_loop for the Arrangement's
-    global loop region, not a clip, and get_clip_info to inspect current values.
-    """
-    opts = params(start=start, end=end, start_marker=start_marker, looping=looping)
-    if not opts:
-        raise ValueError("Provide at least one property to set")
-    r = get_ableton_connection().send_command(
-        "set_clip_loop", {"track_index": track_index, "clip_index": clip_index, **opts}
+    beats_per_bar: Annotated[
+        float,
+        Field(gt=0, le=32, description="Beats per bar for bar|beat formatting (default 4.0)."),
+    ] = 4.0,
+) -> dict:
+    """Read a MIDI clip formatted as compact bar|beat notation (grouping chords on
+    one line, omitting default v100). Much smaller than raw get_clip_notes JSON and
+    round-trips directly back into write_clip_notation."""
+    raw = get_ableton_connection().send_command(
+        "get_clip_notes", {"track_index": track_index, "clip_index": clip_index}
     )
-    return f"Applied: {json.dumps(r)}"
+    text = format_notation(raw.get("notes", []), beats_per_bar=beats_per_bar)
+    return {
+        "clip_name": raw.get("clip_name"),
+        "length": raw.get("length"),
+        "beats_per_bar": beats_per_bar,
+        "note_count": raw.get("note_count", len(raw.get("notes", []))),
+        "notation": text,
+    }
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
+def write_clip_notation(
+    track_index: TrackIndex,
+    clip_index: ClipIndex,
+    notation: Annotated[
+        str,
+        Field(
+            min_length=1,
+            description=(
+                "Compact bar|beat MIDI lines (1-indexed, Live C3=60). Syntax: "
+                "`<bar[-end]>|<beat[+num/den][,beat...]> <pitches|drum_names> "
+                "[d<beats>|n/<val>[.|t]] [v<1-127>] [p<0-1>] [mute]`. "
+                "Use decimals like `1|3.75` for exact beat fractions; `+num/den` adds "
+                "a musical note value (whole note = 4 beats, so `+1/16` = +0.25 beats, "
+                "`+1/8` = +0.5 beats). Example: `1|1 C3 E3 G3 d4 v72\\n1-4|1,3 kick n/16 v105`."
+            ),
+        ),
+    ],
+    length: Annotated[
+        float | None,
+        Field(gt=0, description="Clip length in beats (auto-inferred to full bars when omitted)."),
+    ] = None,
+    beats_per_bar: Annotated[
+        float, Field(gt=0, le=32, description="Beats per bar for bar|beat math (default 4.0).")
+    ] = 4.0,
+    replace: Annotated[
+        bool,
+        Field(description="True replaces/creates the clip; False layers onto an existing clip."),
+    ] = True,
+) -> dict:
+    """Write MIDI notes using compact bar|beat notation instead of verbose note JSON.
+
+    Cuts token usage 3-5x and avoids float-beat errors. Creates or resizes the
+    clip automatically when replace=true."""
+    notes, inferred_length = parse_notation(notation, beats_per_bar=beats_per_bar)
+    clip_len = float(length) if length is not None else inferred_length
+    conn = get_ableton_connection()
+    if not replace:
+        written = conn.send_command(
+            "edit_notes", {"track_index": track_index, "clip_index": clip_index, "add": notes}
+        )
+        return {
+            "mode": "append",
+            "added_count": len(notes),
+            "note_count": written.get("note_count"),
+        }
+    written = write_midi_clip(conn, track_index, clip_index, clip_len, notes)
+    out = {
+        "mode": "replace",
+        "length": clip_len,
+        "bars": round(clip_len / beats_per_bar, 4),
+        "submitted_note_count": len(notes),
+        **written,
+    }
+    oob = sum(1 for n in notes if float(n["start_time"]) >= clip_len)
+    if oob:
+        out["out_of_bounds_count"] = oob
+        oob_msg = (
+            f"{oob} note(s) start at or past clip length {clip_len} beats "
+            "(check bar|beat positions or omit length to auto-size)"
+        )
+        out["warning"] = "; ".join(part for part in (out.get("warning"), oob_msg) if part)
+    return out
+
+
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
 def edit_notes(
-    ctx: Context,
-    track_index: int,
-    clip_index: int,
+    track_index: TrackIndex,
+    clip_index: ClipIndex,
     add: list[dict] | None = None,
     remove: list[dict] | None = None,
-) -> str:
-    """Edit a subset of notes in a MIDI clip without rewriting all of them.
-    add = [{pitch,start_time,duration,velocity,mute}], remove = [{pitch,start_time}] (matched by pitch+start)."""
-    r = get_ableton_connection().send_command(
+    replace: Annotated[
+        bool,
+        Field(
+            description=(
+                "False (default) adds/removes a subset; True REPLACES all notes in the clip with `add`."
+            )
+        ),
+    ] = False,
+) -> dict:
+    """Add, remove, or replace raw MIDI notes in an existing Session clip.
+
+    `add`: [{pitch (0-127, 60=C3), start_time, duration, velocity (1-127), mute}].
+    `remove`: [{pitch, start_time}] (matched by pitch+start, when replace=false).
+    Prefer write_clip_notation for authoring new parts."""
+    conn = get_ableton_connection()
+    if replace:
+        if remove:
+            raise ValueError(
+                "Cannot combine replace=true with `remove`; pass full note list in `add`"
+            )
+        return conn.send_command(
+            "add_notes_to_clip",
+            {"track_index": track_index, "clip_index": clip_index, "notes": add or []},
+        )
+    return conn.send_command(
         "edit_notes",
         {
             "track_index": track_index,
@@ -268,73 +214,146 @@ def edit_notes(
             "remove": remove or [],
         },
     )
-    return f"Clip now has {r.get('note_count')} notes (added {r.get('added')})"
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True))
-def set_clip_color(
-    ctx: Context, track_index: TrackIndex, clip_index: ClipIndex, color_index: ColorIndex
-) -> str:
-    """Set an existing Session clip's palette color without changing its content.
+def set_clip_settings(
+    track_index: TrackIndex,
+    clip_index: ClipIndex,
+    name: OptionalDisplayName = None,
+    color_index: ColorIndex | None = None,
+    loop_start: OptionalClipBeat = None,
+    loop_end: OptionalClipBeat = None,
+    start_marker: OptionalClipBeat = None,
+    looping: OptionalToggleState = None,
+    gain: Annotated[float | None, Field(ge=0, le=1, description="Audio clip gain (0-1).")] = None,
+    pitch_coarse: Annotated[
+        int | None, Field(ge=-48, le=48, description="Audio clip pitch shift in semitones.")
+    ] = None,
+    pitch_fine: Annotated[
+        float | None, Field(ge=-50, le=50, description="Audio clip fine pitch in cents.")
+    ] = None,
+    warping: OptionalToggleState = None,
+    warp_mode: Annotated[
+        int | None,
+        Field(description="0=Beats, 1=Tones, 2=Texture, 3=Re-Pitch, 4=Complex, 6=Complex Pro."),
+    ] = None,
+    signature_numerator: TimeSignatureNumerator | None = None,
+    signature_denominator: TimeSignatureDenominator | None = None,
+    groove_index: Annotated[
+        int | None,
+        Field(
+            ge=-1,
+            description=(
+                "Groove Pool index from get_session_info(include_grooves=true); pass -1 to clear."
+            ),
+        ),
+    ] = None,
+) -> dict:
+    """Update one or more Session clip properties (name, color, loop, audio/warp, meter, groove) in one call.
 
-    This is a visual organization change only. Use set_track_color to recolor
-    the track header instead. Repeating the same color has no additional effect.
-    """
-    get_ableton_connection().send_command(
-        "set_clip_color",
-        {"track_index": track_index, "clip_index": clip_index, "color_index": color_index},
+    Omitted fields stay unchanged. Multiple properties execute together in one batch."""
+    if (signature_numerator is None) != (signature_denominator is None):
+        raise ValueError("Provide both signature_numerator and signature_denominator together")
+
+    base = {"track_index": track_index, "clip_index": clip_index}
+    cmds: list[tuple[str, dict]] = []
+    if name is not None:
+        cmds.append(("set_clip_name", {**base, "name": name}))
+    if color_index is not None:
+        cmds.append(("set_clip_color", {**base, "color_index": color_index}))
+    loop_opts = params(start=loop_start, end=loop_end, start_marker=start_marker, looping=looping)
+    if loop_opts:
+        cmds.append(("set_clip_loop", {**base, **loop_opts}))
+    audio_opts = params(
+        gain=gain,
+        pitch_coarse=pitch_coarse,
+        pitch_fine=pitch_fine,
+        warping=warping,
+        warp_mode=warp_mode,
     )
-    return "Clip color set"
-
-
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def get_clip_info(ctx: Context, track_index: int, clip_index: int) -> str:
-    """Full clip state: loop points, markers, playing position, per-clip time
-    signature; for audio clips also file path, gain display, and warp markers."""
-
-    r = get_ableton_connection().send_command(
-        "get_clip_info", {"track_index": track_index, "clip_index": clip_index}
+    if audio_opts:
+        cmds.append(("set_clip_audio", {**base, **audio_opts}))
+    if signature_numerator is not None:
+        cmds.append(
+            (
+                "set_clip_signature",
+                {
+                    **base,
+                    "numerator": signature_numerator,
+                    "denominator": signature_denominator,
+                },
+            )
+        )
+    if groove_index is not None:
+        groove_payload = dict(base)
+        if groove_index >= 0:
+            groove_payload["groove_index"] = groove_index
+        cmds.append(("set_clip_groove", groove_payload))
+    return run_settings_commands(
+        get_ableton_connection(),
+        cmds,
+        context={"track_index": track_index, "clip_index": clip_index},
     )
-    return json.dumps(r, indent=2)
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
-def duplicate_clip_to(
-    ctx: Context, src_track: int, src_scene: int, dst_track: int, dst_scene: int
-) -> str:
-    """Copy a Session clip to any other track/scene slot (overwrites the
-    destination slot). The cross-track way to build variations."""
-    get_ableton_connection().send_command(
-        "duplicate_clip_to",
-        {
-            "src_track": src_track,
-            "src_scene": src_scene,
-            "dst_track": dst_track,
-            "dst_scene": dst_scene,
-        },
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
+def clip_playback(
+    track_index: TrackIndex,
+    clip_index: ClipIndex,
+    action: Literal["fire", "stop"],
+) -> dict:
+    """Launch (`fire`) or stop (`stop`) one Session-view clip."""
+    cmd = "fire_clip" if action == "fire" else "stop_clip"
+    return get_ableton_connection().send_command(
+        cmd, {"track_index": track_index, "clip_index": clip_index}
     )
-    return f"Copied [{src_track},{src_scene}] -> [{dst_track},{dst_scene}]"
 
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
 def clip_operation(
-    ctx: Context,
-    track_index: int,
-    clip_index: int,
-    op: str,
+    track_index: TrackIndex,
+    clip_index: ClipIndex,
+    op: Literal["quantize", "duplicate_to", "duplicate_loop", "crop", "duplicate_region"],
+    grid: str = "sixteenth",
+    amount: Annotated[float, Field(ge=0, le=1)] = 1.0,
+    dst_track: TrackIndex | None = None,
+    dst_scene: ClipIndex | None = None,
     region_start: float | None = None,
     region_length: float | None = None,
     destination_time: float | None = None,
     pitch: int | None = None,
     transposition_amount: int | None = None,
-) -> str:
-    """Structural clip edits. op: "duplicate_loop" (double the loop, duplicating
-    notes - extend 2 bars to 4 before adding variation), "crop" (discard
-    material outside the loop), "duplicate_region" (copy notes from
-    region_start/region_length to destination_time, optionally transposing by
-    transposition_amount semitones; pitch=-1 means all pitches)."""
-    if op not in ("duplicate_loop", "crop", "duplicate_region"):
-        raise ValueError(f"Unknown op '{op}'. Valid: duplicate_loop, crop, duplicate_region")
+) -> dict:
+    """Structural and rhythmic edits on a Session clip.
+
+    - quantize: snap MIDI notes toward `grid` (quarter/eighth/eighth_triplet/sixteenth/
+      sixteenth_triplet/thirtysecond) by `amount` (0-1).
+    - duplicate_to: copy clip to `(dst_track, dst_scene)` (overwrites destination).
+    - duplicate_loop: double the loop length and duplicate its notes.
+    - crop: discard material outside the loop braces.
+    - duplicate_region: copy notes from `(region_start, region_length)` to `destination_time`,
+      optionally transposing (`pitch=-1` = all pitches)."""
+    conn = get_ableton_connection()
+    if op == "quantize":
+        if grid not in VALID_GRIDS:
+            raise ValueError(f"Unknown grid '{grid}'. Valid: {', '.join(VALID_GRIDS)}")
+        return conn.send_command(
+            "quantize_clip",
+            {"track_index": track_index, "clip_index": clip_index, "grid": grid, "amount": amount},
+        )
+    if op == "duplicate_to":
+        if dst_track is None or dst_scene is None:
+            raise ValueError("op='duplicate_to' requires `dst_track` and `dst_scene`")
+        return conn.send_command(
+            "duplicate_clip_to",
+            {
+                "src_track": track_index,
+                "src_scene": clip_index,
+                "dst_track": dst_track,
+                "dst_scene": dst_scene,
+            },
+        )
     op_params = {}
     if op == "duplicate_region":
         missing = [
@@ -355,25 +374,15 @@ def clip_operation(
             pitch=pitch,
             transposition_amount=transposition_amount,
         )
-    r = get_ableton_connection().send_command(
+    return conn.send_command(
         "clip_op",
         {"track_index": track_index, "clip_index": clip_index, "op": op, "params": op_params},
     )
-    return f"{op} done; clip length now {r.get('length')}"
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
-def set_clip_signature(
-    ctx: Context, track_index: int, clip_index: int, numerator: int, denominator: int
-) -> str:
-    """Set a clip's own time signature (polymeter / odd-bar loops)."""
-    r = get_ableton_connection().send_command(
-        "set_clip_signature",
-        {
-            "track_index": track_index,
-            "clip_index": clip_index,
-            "numerator": numerator,
-            "denominator": denominator,
-        },
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
+def delete_clip(track_index: TrackIndex, clip_index: ClipIndex) -> dict:
+    """Delete the existing Session-view clip in a slot, leaving the slot empty."""
+    return get_ableton_connection().send_command(
+        "delete_clip", {"track_index": track_index, "clip_index": clip_index}
     )
-    return f"Clip signature: {r.get('signature')}"

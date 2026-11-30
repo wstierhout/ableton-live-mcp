@@ -8,6 +8,7 @@ parsers.
 """
 
 import gzip
+import math
 import os
 import zlib
 from xml.etree import ElementTree as ET
@@ -29,16 +30,22 @@ def load_gz_xml(path, noun=".als"):
     if not os.path.isfile(path):
         return None, path, f"No file at {path}. Pass the full path to a {noun} file."
     try:
+        parser = ET.XMLParser()
+        size = 0
         with gzip.open(path, "rb") as f:
-            data = f.read(MAX_XML_BYTES + 1)
-        if len(data) > MAX_XML_BYTES:
+            while chunk := f.read(min(65536, MAX_XML_BYTES + 1 - size)):
+                size += len(chunk)
+                if size > MAX_XML_BYTES:
+                    break
+                parser.feed(chunk)
+        if size > MAX_XML_BYTES:
             return (
                 None,
                 path,
                 f"{path} decompresses past {MAX_XML_BYTES // (1024 * 1024)} MB; "
                 f"refusing to parse it (corrupt or not a real {noun} file).",
             )
-        root = ET.fromstring(data)
+        root = parser.close()
     except (gzip.BadGzipFile, EOFError, zlib.error):
         return None, path, f"{path} is not a valid gzip-compressed {noun} file."
     except ET.ParseError as e:
@@ -69,7 +76,8 @@ def _val(elem, default=None):
 
 def _fnum(elem, default=None):
     try:
-        return float(_val(elem))
+        value = float(_val(elem))
+        return value if math.isfinite(value) else default
     except (TypeError, ValueError):
         return default
 
@@ -81,7 +89,7 @@ def _inum(elem, default=None):
     except (TypeError, ValueError):
         try:
             return int(float(v))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return default
 
 
@@ -93,7 +101,8 @@ def _flag(elem, default=False):
 def _afloat(elem, name, default=None):
     """Read a named attribute as a float (used for MidiNoteEvent Time/Velocity)."""
     try:
-        return float(elem.get(name))
+        value = float(elem.get(name))
+        return value if math.isfinite(value) else default
     except (TypeError, ValueError):
         return default
 
@@ -105,5 +114,5 @@ def _aint(elem, name, default=None):
     except (TypeError, ValueError):
         try:
             return int(float(v))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return default

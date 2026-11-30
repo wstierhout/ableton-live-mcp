@@ -7,11 +7,13 @@ inverted as the track activator; the master's dynamics usually sit inside a
 rack; frozen tracks store phantom clips under FreezeSequencer).
 """
 
+import asyncio
 import gzip
-import json
+from pathlib import Path
 
 import pytest
 
+from ableton_live_mcp.app import mcp
 from ableton_live_mcp.tools import offline
 from ableton_live_mcp.tools._als_parse import _load
 
@@ -24,139 +26,7 @@ from ableton_live_mcp.tools._als_parse import _load
 #  - "Vox": an audio track, audible, with no clips (unfinished-work lint).
 # Master: an Audio Effect Rack holding a Glue Compressor — dynamics inside a
 # rack, which the no_master_dynamics lint must still see.
-_ALS_XML = """<?xml version="1.0" encoding="UTF-8"?>
-<Ableton MajorVersion="5" MinorVersion="12.0_12049" Creator="Ableton Live 12.0">
-  <LiveSet>
-    <Tracks>
-      <MidiTrack>
-        <Name><EffectiveName Value="Keys"/><UserName Value=""/></Name>
-        <Color Value="17"/>
-        <AutomationEnvelopes><Envelopes>
-          <AutomationEnvelope/>
-        </Envelopes></AutomationEnvelopes>
-        <DeviceChain>
-          <Mixer>
-            <Speaker><Manual Value="false"/></Speaker>
-            <SoloSink Value="false"/>
-            <Volume><Manual Value="0.85"/></Volume>
-            <Pan><Manual Value="-0.25"/></Pan>
-          </Mixer>
-          <MainSequencer>
-            <ClipSlotList>
-              <ClipSlot><ClipSlot><Value>
-                <MidiClip>
-                  <CurrentStart Value="0"/>
-                  <CurrentEnd Value="4"/>
-                  <Name Value="Chords"/>
-                  <Loop><LoopOn Value="true"/></Loop>
-                  <Notes>
-                    <KeyTracks>
-                      <KeyTrack>
-                        <MidiKey Value="60"/>
-                        <Notes>
-                          <MidiNoteEvent Time="0" Duration="1" Velocity="100"/>
-                          <MidiNoteEvent Time="2" Duration="1" Velocity="90"/>
-                        </Notes>
-                      </KeyTrack>
-                    </KeyTracks>
-                  </Notes>
-                </MidiClip>
-              </Value></ClipSlot></ClipSlot>
-            </ClipSlotList>
-          </MainSequencer>
-          <FreezeSequencer>
-            <ClipSlotList>
-              <ClipSlot><ClipSlot><Value>
-                <AudioClip>
-                  <CurrentStart Value="0"/>
-                  <CurrentEnd Value="4"/>
-                  <Name Value="Freeze 1"/>
-                </AudioClip>
-              </Value></ClipSlot></ClipSlot>
-            </ClipSlotList>
-          </FreezeSequencer>
-          <DeviceChain>
-            <Devices>
-              <Operator>
-                <On><Manual Value="true"/></On>
-                <UserName Value=""/>
-              </Operator>
-            </Devices>
-          </DeviceChain>
-        </DeviceChain>
-      </MidiTrack>
-      <AudioTrack>
-        <Name><EffectiveName Value="Vox"/></Name>
-        <Color Value="4"/>
-        <DeviceChain>
-          <Mixer>
-            <Speaker><Manual Value="true"/></Speaker>
-            <SoloSink Value="false"/>
-            <Volume><Manual Value="0.6309573444801932"/></Volume>
-            <Pan><Manual Value="0.0"/></Pan>
-          </Mixer>
-          <MainSequencer><ClipSlotList/></MainSequencer>
-          <DeviceChain><Devices/></DeviceChain>
-        </DeviceChain>
-      </AudioTrack>
-    </Tracks>
-    <MainTrack>
-      <Name><EffectiveName Value="Main"/></Name>
-      <AutomationEnvelopes><Envelopes>
-        <AutomationEnvelope/>
-        <AutomationEnvelope/>
-      </Envelopes></AutomationEnvelopes>
-      <DeviceChain>
-        <Mixer>
-          <Speaker><Manual Value="true"/></Speaker>
-          <Volume><Manual Value="1.0"/></Volume>
-          <Pan><Manual Value="0.0"/></Pan>
-          <Tempo><Manual Value="92.5"/></Tempo>
-          <TimeSignature>
-            <TimeSignatures>
-              <RemoteableTimeSignature>
-                <Numerator Value="4"/>
-                <Denominator Value="4"/>
-              </RemoteableTimeSignature>
-            </TimeSignatures>
-          </TimeSignature>
-        </Mixer>
-        <DeviceChain>
-          <Devices>
-            <AudioEffectGroupDevice>
-              <On><Manual Value="true"/></On>
-              <UserName Value="Master Bus"/>
-              <Branches>
-                <AudioEffectBranch>
-                  <DeviceChain>
-                    <AudioToAudioDeviceChain>
-                      <Devices>
-                        <GlueCompressor>
-                          <On><Manual Value="true"/></On>
-                          <UserName Value=""/>
-                        </GlueCompressor>
-                      </Devices>
-                    </AudioToAudioDeviceChain>
-                  </DeviceChain>
-                </AudioEffectBranch>
-              </Branches>
-            </AudioEffectGroupDevice>
-          </Devices>
-        </DeviceChain>
-      </DeviceChain>
-    </MainTrack>
-    <Scenes>
-      <Scene><Name Value="Intro"/></Scene>
-      <Scene><Name Value="Drop"/></Scene>
-    </Scenes>
-    <Locators>
-      <Locators>
-        <Locator><Time Value="16"/><Name Value="Verse"/></Locator>
-      </Locators>
-    </Locators>
-  </LiveSet>
-</Ableton>
-"""
+_ALS_XML = (Path(__file__).parent / "fixtures/minimal-set.xml").read_text()
 
 
 def _write_als(tmp_path, xml, name="Test Set.als"):
@@ -181,6 +51,19 @@ def test_parse_basics(als):
     assert len(data["tracks"]) == 2
     assert data["scenes"] == ["Intro", "Drop"]
     assert data["locators"] == [{"time": 16.0, "name": "Verse"}]
+
+
+def test_tolerant_xml_readers_ignore_nonfinite_numbers():
+    from xml.etree import ElementTree as ET
+
+    from ableton_live_mcp.tools._als_xml import _afloat, _aint, _fnum, _inum
+
+    for bad in ("inf", "-inf", "nan"):
+        elem = ET.Element("Node", Value=bad, Time=bad)
+        assert _fnum(elem, 1.0) == 1.0
+        assert _inum(elem, 2) == 2
+        assert _afloat(elem, "Time", 3.0) == 3.0
+        assert _aint(elem, "Time", 4) == 4
 
 
 def test_track_mixer_fields(als):
@@ -246,7 +129,7 @@ def test_non_ableton_xml_error(tmp_path):
 
 
 def test_als_summary_tool(als):
-    out = json.loads(offline.als_summary(None, als))
+    out = offline.inspect_als(als, view="summary")
     assert out["tempo"] == 92.5
     assert out["track_count"] == 2
     tracks = {t["name"]: t for t in out["tracks"]}
@@ -255,7 +138,7 @@ def test_als_summary_tool(als):
 
 
 def test_als_find_unfinished_tool(als):
-    out = json.loads(offline.als_find_unfinished(None, als))
+    out = offline.inspect_als(als, view="unfinished")
     codes = {i["code"] for i in out["issues"]}
     # The muted MIDI track and empty audio track must be flagged...
     assert "muted_track" in codes
@@ -267,16 +150,114 @@ def test_als_find_unfinished_tool(als):
 def test_als_diff_tool(tmp_path):
     a = _write_als(tmp_path, _ALS_XML, "v1.als")
     b = _write_als(tmp_path, _ALS_XML.replace('Value="92.5"', 'Value="100"'), "v2.als")
-    out = json.loads(offline.als_diff(None, a, b))
+    out = offline.als_diff(a, b)
     assert out["changes"]["tempo"] == {"from": 92.5, "to": 100.0}
     assert out["changes"]["tracks_added"] == []
     assert out["changes"]["tracks_removed"] == []
 
 
+def test_als_diff_preserves_duplicate_and_literal_suffixed_track_names(tmp_path):
+    def changes(a, b):
+        result = asyncio.run(mcp.call_tool("als_diff", {"path_a": a, "path_b": b}))
+        assert not result.isError
+        return result.structuredContent["data"]["changes"]
+
+    tracks = "".join(
+        f'<MidiTrack><Name><EffectiveName Value="{name}"/></Name><DeviceChain>'
+        '<Mixer><Speaker><Manual Value="true"/></Speaker></Mixer>'
+        "</DeviceChain></MidiTrack>"
+        for name in ("Kick", "Kick", "Kick #2")
+    )
+    xml = f"<Ableton><LiveSet><Tracks>{tracks}</Tracks></LiveSet></Ableton>"
+    a = _write_als(tmp_path, xml, "before.als")
+    # Change only the second Kick; the literal Kick #2 must not hide it.
+    before, middle, after = xml.split('Value="true"', 2)
+    changed = 'Value="true"'.join((before, middle)) + 'Value="false"' + after
+    b = _write_als(tmp_path, changed, "after.als")
+    out = changes(a, b)
+    assert len(out["tracks_modified"]) == 1
+    modified = out["tracks_modified"][0]
+    assert modified["name"] == "Kick" and modified["occurrence"] == 2
+    assert modified["index_a"] == modified["index_b"] == 1
+    assert modified["muted"] == {"from": False, "to": True}
+    empty = _write_als(tmp_path, "<Ableton><LiveSet><Tracks/></LiveSet></Ableton>", "empty.als")
+    removed = changes(a, empty)["tracks_removed"]
+    assert len(removed) == len(set(removed)) == 3
+    assert "Kick" in removed and "Kick #2" in removed
+
+
 def test_als_extract_midi_tool(als):
-    out = json.loads(offline.als_extract_midi(None, als, 0))
+    out = offline.inspect_als(als, view="midi", track_index=0)
     assert out["track"] == "Keys"
     assert len(out["clips"]) == 1
     assert len(out["clips"][0]["notes"]) == 2
     with pytest.raises(ValueError, match="No track at index"):
-        offline.als_extract_midi(None, als, 9)
+        offline.inspect_als(als, view="midi", track_index=9)
+
+
+def test_als_extracts_live12_vst3_vst2_au_and_m4l_device_names(tmp_path):
+    xml = """<Ableton Creator="Ableton Live 12.4.16" MinorVersion="12.0_12402"><LiveSet>
+      <Tracks>
+        <MidiTrack>
+          <Name><EffectiveName Value="Drums"/></Name>
+          <DeviceChain><DeviceChain><Devices>
+            <PluginDevice>
+              <UserName Value=""/>
+              <PluginDesc>
+                <Vst3PluginInfo>
+                  <Preset><Vst3Preset><Name Value=""/></Vst3Preset></Preset>
+                  <Name Value="TapeComp 3"/>
+                </Vst3PluginInfo>
+              </PluginDesc>
+            </PluginDevice>
+            <PluginDevice>
+              <UserName Value=""/>
+              <PluginDesc>
+                <VstPluginInfo><PlugName Value="PolySynth"/></VstPluginInfo>
+              </PluginDesc>
+            </PluginDevice>
+            <AuPluginDevice>
+              <UserName Value=""/>
+              <PluginDesc>
+                <AuPluginInfo><Name Value="VintageTape"/></AuPluginInfo>
+              </PluginDesc>
+            </AuPluginDevice>
+            <MxDeviceAudioEffect>
+              <UserName Value=""/>
+              <PatchRef><FileRef><Name Value="LFO.amxd"/></FileRef></PatchRef>
+            </MxDeviceAudioEffect>
+            <MxDeviceMidiEffect>
+              <UserName Value=""/>
+              <PatchRef><Value><AbletonDefaultPresetRef>
+                <FileRef><Path Value="/Library/Max/Shaper.amxd"/></FileRef>
+              </AbletonDefaultPresetRef></Value></PatchRef>
+            </MxDeviceMidiEffect>
+            <AudioEffectGroupDevice>
+              <UserName Value="FX Rack"/>
+              <Branches><AudioEffectBranch><DeviceChain><Devices>
+                <PluginDevice>
+                  <UserName Value=""/>
+                  <PluginDesc>
+                    <Vst3PluginInfo>
+                      <Preset><Vst3Preset><Name Value=""/></Vst3Preset></Preset>
+                      <Name Value="ParamEQ 3"/>
+                    </Vst3PluginInfo>
+                  </PluginDesc>
+                </PluginDevice>
+              </Devices></DeviceChain></AudioEffectBranch></Branches>
+            </AudioEffectGroupDevice>
+          </Devices></DeviceChain></DeviceChain>
+        </MidiTrack>
+      </Tracks>
+    </LiveSet></Ableton>"""
+    als_path = _write_als(tmp_path, xml, "plugins.als")
+    summary = offline.inspect_als(als_path, view="summary", refresh=True)
+    assert summary["tracks"][0]["devices"] == [
+        "TapeComp 3",
+        "PolySynth",
+        "VintageTape",
+        "LFO",
+        "Shaper",
+        "FX Rack",
+        "ParamEQ 3",
+    ]
