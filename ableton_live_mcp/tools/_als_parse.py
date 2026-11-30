@@ -40,12 +40,15 @@ _M4L_TAGS = {"MxDeviceAudioEffect", "MxDeviceInstrument", "MxDeviceMidiEffect"}
 
 
 def _note_event(ev, pitch):
-    return {
+    note = {
         "pitch": pitch,
         "start": _afloat(ev, "Time", 0.0),
         "duration": _afloat(ev, "Duration", 0.0),
         "velocity": _afloat(ev, "Velocity", 100.0),
     }
+    if ev.get("IsEnabled", "").strip().lower() == "false":
+        note["mute"] = True
+    return note
 
 
 def _clip_notes(clip_elem):
@@ -216,6 +219,25 @@ def _track(elem, index, include_notes=True):
     }
 
 
+def _time_signature(live_set, master_elem):
+    """Read the song meter from Live's encoded mixer value, RemoteableTimeSignature, or legacy tags."""
+    if master_elem is not None:
+        encoded = _inum(master_elem.find("DeviceChain/Mixer/TimeSignature/Manual"))
+        if encoded is not None and 0 <= encoded <= 494:
+            return f"{encoded % 99 + 1}/{1 << (encoded // 99)}"
+        rts = master_elem.find(
+            "DeviceChain/Mixer/TimeSignature/TimeSignatures/RemoteableTimeSignature"
+        )
+        if rts is not None:
+            num, den = _inum(rts.find("Numerator")), _inum(rts.find("Denominator"))
+            if num and den and num > 0 and den > 0:
+                return f"{num}/{den}"
+    return "{}/{}".format(
+        _inum(live_set.find(".//TimeSignatureNumerator"), 4),
+        _inum(live_set.find(".//TimeSignatureDenominator"), 4),
+    )
+
+
 def _parse_root(root, path, include_notes=True):
     """Extract a plain dict from a parsed <Ableton> root."""
     live_set = root.find("LiveSet")
@@ -249,10 +271,7 @@ def _parse_root(root, path, include_notes=True):
         "creator": root.get("Creator"),
         "minor_version": root.get("MinorVersion"),
         "tempo": tempo,
-        "time_signature": "{}/{}".format(
-            _inum(live_set.find(".//TimeSignatureNumerator"), 4),
-            _inum(live_set.find(".//TimeSignatureDenominator"), 4),
-        ),
+        "time_signature": _time_signature(live_set, master_elem),
         "tracks": tracks,
         "master": _track(master_elem, -1, include_notes) if master_elem is not None else None,
         "scenes": scenes,

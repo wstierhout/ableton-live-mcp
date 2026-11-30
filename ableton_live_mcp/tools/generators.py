@@ -410,6 +410,7 @@ def generate_chords(
             center=center_pitch,
             velocity=64 if velocity is None else velocity,
             voices=voices,
+            humanize=humanize,
             seed=seed,
         )
         count = _write_clip(track_index, clip_index, len(chords) * beats_per_chord, notes)

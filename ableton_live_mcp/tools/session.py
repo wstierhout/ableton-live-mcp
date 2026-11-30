@@ -369,6 +369,10 @@ def batch_commands(
                 p = command.get("params") or {}
                 if not isinstance(p, dict) or not isinstance(p.get("notation"), str):
                     raise ValueError("write_clip_notation batch step requires params.notation")
+                if p.get("track_index") is None or p.get("clip_index") is None:
+                    raise ValueError(
+                        "write_clip_notation batch step requires params.track_index and params.clip_index"
+                    )
                 beats_per_bar = float(p.get("beats_per_bar", 4.0))
                 notes, inferred = parse_notation(p["notation"], beats_per_bar=beats_per_bar)
                 clip_len = float(p["length"]) if p.get("length") is not None else inferred

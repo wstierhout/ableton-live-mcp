@@ -41,7 +41,7 @@ from _Framework.ControlSurface import ControlSurface
 DEFAULT_PORT = int(os.environ.get("ABLETON_MCP_PORT", "9877"))
 HOST = os.environ.get("ABLETON_MCP_HOST", "127.0.0.1")
 MAX_REQUEST_BYTES = 10 * 1024 * 1024  # backstop against a poisoned request buffer
-BRIDGE_VERSION = "2.0.0"
+BRIDGE_VERSION = "2.0.1"
 BRIDGE_PROTOCOL = 2
 
 
@@ -52,7 +52,7 @@ def _loaded_script_hash():
             path = (os.path.join(os.path.dirname(os.path.dirname(path)), "__init__.py")
                     if os.path.basename(os.path.dirname(path)) == "__pycache__" else path[:-1])
         with open(path, "rb") as source:
-            return _sha256(source.read()).hexdigest() if _sha256 else None
+            return _sha256(source.read().replace(b"\r\n", b"\n")).hexdigest() if _sha256 else None
     except Exception:
         return None
 
@@ -66,6 +66,10 @@ class CommandFailure(Exception):
     def __init__(self, message, details):
         Exception.__init__(self, message)
         self.details = details
+
+
+def _preflight_error(message):
+    return CommandFailure(message, {"may_have_applied": False})
 
 
 class _Deferred:
@@ -665,6 +669,7 @@ class AbletonMCP(ControlSurface):
         lock = getattr(self, "_main_queue_lock", None)
         rejected = False
         use_fallback = False
+        pending = None
         with lock or nullcontext():
             if getattr(self, "_disconnected", False):
                 rejected = True
@@ -672,14 +677,32 @@ class AbletonMCP(ControlSurface):
                 self._main_queue.append((callback, on_disconnect))
             else:
                 use_fallback = True
+                if on_disconnect is not None:
+                    pending = self.__dict__.setdefault("_fallback_disconnects", set())
+                    pending.add(on_disconnect)
         if rejected:
             if on_disconnect is not None:
                 on_disconnect()
             return
         if use_fallback:
+            def run_fallback():
+                with lock or nullcontext():
+                    if pending is not None:
+                        pending.discard(on_disconnect)
+                    if getattr(self, "_disconnected", False):
+                        return
+                callback()
             # Always pass delay >= 1: ControlSurface.schedule_message(0) from a
             # background thread decrements to -1 (truthy!) and burns ~400 ms.
-            self.schedule_message(1, callback)
+            try:
+                self.schedule_message(1, run_fallback)
+            except Exception:
+                with lock or nullcontext():
+                    if pending is not None:
+                        pending.discard(on_disconnect)
+                    if getattr(self, "_disconnected", False):
+                        return
+                raise
 
     def disconnect(self):
         """Called when Ableton closes or the control surface is removed"""
@@ -693,20 +716,22 @@ class AbletonMCP(ControlSurface):
             self._dispatch_timer = None
             q = getattr(self, "_main_queue", None)
             if q is not None:
-                dropped = list(q)
+                dropped.extend(e[1] for e in q if isinstance(e, tuple) and e[1] is not None)
                 q.clear()
+            pending_fb = getattr(self, "_fallback_disconnects", None)
+            if pending_fb:
+                dropped.extend(pending_fb)
+                pending_fb.clear()
         if timer is not None:
             try:
                 timer.stop()
             except Exception:
                 pass
-        for entry in dropped:
-            on_disconnect = entry[1] if isinstance(entry, tuple) else None
-            if on_disconnect is not None:
-                try:
-                    on_disconnect()
-                except Exception:
-                    pass
+        for on_disconnect in dropped:
+            try:
+                on_disconnect()
+            except Exception:
+                pass
 
         # Stop the server
         if self.server:
@@ -742,7 +767,8 @@ class AbletonMCP(ControlSurface):
         """Start the socket server in a separate thread"""
         try:
             self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if os.name != "nt":
+                self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self.server.bind((HOST, DEFAULT_PORT))
             self.server.listen(5)  # Allow up to 5 pending connections
 
@@ -1132,6 +1158,9 @@ class AbletonMCP(ControlSurface):
             with self._receipt_lock:
                 if receipt["state"] == "cancelled_before_start":
                     return
+                if time.monotonic() >= reply_deadline:
+                    receipt["state"] = "cancelled_before_start"
+                    return
                 receipt["state"] = "running"
             try:
                 guarded = self._guard_target(params)
@@ -1160,19 +1189,19 @@ class AbletonMCP(ControlSurface):
 
         self._schedule_main(main_thread_task, on_disconnect=on_disconnect)
         try:
-            return response_queue.get(timeout=timeout)
+            return response_queue.get(timeout=max(0.0, reply_deadline - time.monotonic()))
         except queue.Empty:
             with self._receipt_lock:
                 if receipt.get("response"):
                     return receipt["response"]
-                queued = receipt["state"] == "queued"
-                if queued:
+                if receipt["state"] == "queued":
                     receipt["state"] = "cancelled_before_start"
                 state = receipt["state"]
+            not_started = state == "cancelled_before_start"
             return {"status": "error", "operation_id": operation_id,
                     "message": ("Timed out before starting; operation cancelled and will not apply late. A modal dialog may block Live."
-                                if queued else "Timed out after starting; outcome is uncertain. Inspect the operation receipt and Live state before retrying."),
-                    "details": {"state": state, "may_have_applied": mutating and not queued}}
+                                if not_started else "Timed out after starting; outcome is uncertain. Inspect the operation receipt and Live state before retrying."),
+                    "details": {"state": state, "may_have_applied": mutating and not not_started}}
 
     def _get_operation_status(self, operation_id):
         with self._receipt_lock:
@@ -1295,9 +1324,12 @@ class AbletonMCP(ControlSurface):
             "bridge_sha256": LOADED_SCRIPT_SHA256,
             "capabilities": ["batch_preflight", "confirmed_transport", "confirmed_locator",
                              "automation_v2", "automation_readback", "chain_display_values", "operation_receipts", "stable_track_guards", "bulk_session_notes",
-                             "bounded_batch_undo", "recording_sample_bounds", "write_midi_clip", "device_assembly",
+                             "bounded_batch_undo", "recording_sample_bounds", "write_midi_clip",
                              "chain_device_parameters", "unified_device_targets"],
         }
+        sample_track = self._song.tracks[0] if self._song.tracks else getattr(self._song, "master_track", None)
+        if callable(getattr(sample_track, "insert_device", None)):
+            result["capabilities"].append("device_assembly")
         if self._live_version() == "12.4.16":
             result["capabilities"].append("automation_zero_boundary")
         return result
@@ -1426,21 +1458,21 @@ class AbletonMCP(ControlSurface):
         """Create or resize a MIDI clip and replace its notes in a single round-trip."""
         length = float(length)
         if not math.isfinite(length) or length <= 0:
-            raise ValueError("Clip length must be a finite positive number")
+            raise _preflight_error("Clip length must be a finite positive number")
         prepared = self._prepare_events(notes, "notes")
         track = self._get_track(track_index)
         if clip_index < 0 or clip_index >= len(track.clip_slots):
-            raise IndexError("Clip index out of range")
+            raise _preflight_error("Clip index out of range")
         clip_slot = track.clip_slots[clip_index]
         if clip_slot.has_clip:
             clip = clip_slot.clip
             if not getattr(clip, "is_midi_clip", False):
-                raise ValueError("The occupied slot is not a confirmed MIDI clip; no clip was changed")
+                raise _preflight_error("The occupied slot is not a confirmed MIDI clip; no clip was changed")
             has_extended = hasattr(clip, "remove_notes_extended") and hasattr(clip, "add_new_notes")
             if has_extended:
                 tuple(self._make_note_spec(n) for n in prepared)
             elif self._has_extended_expression(prepared):
-                raise ValueError("Legacy note API cannot preserve extended expression; no clip was changed")
+                raise _preflight_error("Legacy note API cannot preserve extended expression; no clip was changed")
             self._set_clip_loop(
                 track_index,
                 clip_index,
@@ -1448,6 +1480,10 @@ class AbletonMCP(ControlSurface):
             )
         else:
             clip_slot.create_clip(length)
+            try:
+                return self._add_notes_to_clip(track_index, clip_index, prepared)
+            except CommandFailure as exc:
+                raise CommandFailure(str(exc), dict(exc.details, may_have_applied=True))
         return self._add_notes_to_clip(track_index, clip_index, prepared)
 
     def _create_audio_clip(self, track_index, clip_index, path):
@@ -1458,10 +1494,10 @@ class AbletonMCP(ControlSurface):
         not available in earlier 12.0.x releases).
         """
         if not path:
-            raise ValueError("Audio file path is required")
+            raise _preflight_error("Audio file path is required")
 
         if not os.path.isabs(path):
-            raise ValueError(f"Audio file path must be absolute (got: {path})")
+            raise _preflight_error(f"Audio file path must be absolute (got: {path})")
 
         track = self._get_track(track_index)
 
@@ -1469,18 +1505,18 @@ class AbletonMCP(ControlSurface):
         # tracks don't. Reject MIDI / return tracks up front so the caller
         # gets a clear error instead of a Live API exception.
         if getattr(track, "has_midi_input", False) or not getattr(track, "has_audio_input", True):
-            raise ValueError(f"Track {track_index} is not an audio track")
+            raise _preflight_error(f"Track {track_index} is not an audio track")
 
         if clip_index < 0 or clip_index >= len(track.clip_slots):
-            raise IndexError("Clip index out of range")
+            raise _preflight_error("Clip index out of range")
 
         clip_slot = track.clip_slots[clip_index]
 
         if clip_slot.has_clip:
-            raise Exception("Clip slot already has a clip")
+            raise _preflight_error("Clip slot already has a clip")
 
         if not hasattr(clip_slot, "create_audio_clip"):
-            raise Exception(
+            raise _preflight_error(
                 "ClipSlot.create_audio_clip is unavailable in this Ableton Live "
                 "version. Requires Live 12.0.5 or newer."
             )
@@ -2589,7 +2625,9 @@ class AbletonMCP(ControlSurface):
         clip = self._get_clip(track_index, clip_index)
         if not clip.is_midi_clip:
             raise Exception("Not a MIDI clip")
-        if hasattr(clip, "remove_notes_extended") and hasattr(clip, "add_new_notes"):
+        if (hasattr(clip, "remove_notes_extended")
+                and hasattr(clip, "add_new_notes")
+                and hasattr(clip, "get_notes_extended")):
             # Targeted O(adds+removes) edit - no full rewrite.
             specs = tuple(self._make_note_spec(n) for n in add)
             removed = 0
@@ -2600,8 +2638,12 @@ class AbletonMCP(ControlSurface):
                 removed += before
             if add:
                 clip.add_new_notes(specs)
-            total = len(clip.get_all_notes_extended())
-            return {"note_count": total, "added": len(add), "removed": removed}
+            all_notes = (
+                clip.get_all_notes_extended()
+                if hasattr(clip, "get_all_notes_extended")
+                else clip.get_notes_extended(0, 128, -(2 ** 14), 2 ** 15)
+            )
+            return {"note_count": len(all_notes), "added": len(add), "removed": removed}
         # legacy fallback: read-filter-rewrite
         existing = self._read_all_notes(clip)
 
@@ -3293,7 +3335,7 @@ class AbletonMCP(ControlSurface):
             try:
                 return Live.Clip.MidiNoteSpecification(**kwargs)
             except TypeError:
-                raise ValueError("This Live build cannot preserve extended note expression; no notes replaced")
+                raise _preflight_error("This Live build cannot preserve extended note expression; no notes replaced")
 
     @staticmethod
     def _has_extended_expression(note_dicts):
@@ -3316,7 +3358,7 @@ class AbletonMCP(ControlSurface):
             clip.add_new_notes(specs)
         else:
             if self._has_extended_expression(note_dicts):
-                raise ValueError("Legacy note API cannot preserve extended expression; no notes replaced")
+                raise _preflight_error("Legacy note API cannot preserve extended expression; no notes replaced")
             notes = tuple((int(n["pitch"]), float(n["start_time"]), float(n["duration"]),
                            int(n["velocity"]), n["mute"]) for n in note_dicts)
             clip.remove_notes(-(2 ** 14), 0, 2 ** 15, 128)
@@ -3324,9 +3366,14 @@ class AbletonMCP(ControlSurface):
 
     def _read_all_notes(self, clip, max_notes=None):
         """Read notes via the extended API (incl. probability/deviation) when available."""
-        if hasattr(clip, "get_all_notes_extended"):
+        if hasattr(clip, "get_all_notes_extended") or hasattr(clip, "get_notes_extended"):
+            source = (
+                clip.get_all_notes_extended()
+                if hasattr(clip, "get_all_notes_extended")
+                else clip.get_notes_extended(0, 128, -(2 ** 14), 2 ** 15)
+            )
             out = []
-            for n in clip.get_all_notes_extended():
+            for n in source:
                 if max_notes is not None and len(out) >= max_notes:
                     break
                 out.append({"pitch": n.pitch, "start_time": n.start_time,
@@ -3434,7 +3481,12 @@ class AbletonMCP(ControlSurface):
 
     def _create_take_lane(self, track_index):
         track = self._get_track(track_index)
-        track.create_take_lane()
+        creator = getattr(track, "create_take_lane", None)
+        if not callable(creator):
+            raise _preflight_error(
+                "create_take_lane requires Ableton Live 12.2+ runtime API support"
+            )
+        creator()
         return {"track": track.name, "take_lane_count": len(track.take_lanes)}
 
     def _snapshot_track_ids(self, current_tracks):
@@ -3936,32 +3988,31 @@ class AbletonMCP(ControlSurface):
                        rack_index=None, chain_index=None):
         """Insert a native Live device by name on a track or inside a rack chain (Live 12.3+)."""
         if not isinstance(device_name, str) or not device_name.strip():
-            raise ValueError("device_name must be a non-empty string")
+            raise _preflight_error("device_name must be a non-empty string")
         name = device_name.strip()
         if rack_index is not None or chain_index is not None:
             if rack_index is None or chain_index is None:
-                raise ValueError("Provide both rack_index and chain_index when inserting into a rack chain")
+                raise _preflight_error("Provide both rack_index and chain_index when inserting into a rack chain")
             rack = self._get_device(track_index, int(rack_index), track_type)
             if not getattr(rack, "can_have_chains", False):
-                raise ValueError(f"'{rack.name}' is not a rack")
+                raise _preflight_error(f"'{rack.name}' is not a rack")
             chains = rack.chains
             ci = int(chain_index)
             if not 0 <= ci < len(chains):
-                raise IndexError("Chain index out of range")
+                raise _preflight_error("Chain index out of range")
             container = chains[ci]
         else:
             container = self._resolve_track(track_index, track_type)
         inserter = getattr(container, "insert_device", None)
         if not callable(inserter):
-            raise CommandFailure(
+            raise _preflight_error(
                 "insert_device requires Ableton Live 12.3+ runtime API support on this container; "
-                "use search_browser + load_instrument_or_effect instead",
-                {"may_have_applied": False},
+                "use search_browser + load_browser_item instead"
             )
         idx = int(device_index)
         existing_len = len(container.devices)
         if idx < -1 or idx > existing_len:
-            raise IndexError(f"device_index {idx} out of range (-1 or 0..{existing_len})")
+            raise _preflight_error(f"device_index {idx} out of range (-1 or 0..{existing_len})")
         try:
             if idx == -1:
                 try:
@@ -4003,10 +4054,7 @@ class AbletonMCP(ControlSurface):
         """Move or reorder a device within or across tracks (Live 12.3+ Song.move_device)."""
         mover = getattr(self._song, "move_device", None)
         if not callable(mover):
-            raise CommandFailure(
-                "move_device requires Ableton Live 12.3+ runtime API support",
-                {"may_have_applied": False},
-            )
+            raise _preflight_error("move_device requires Ableton Live 12.3+ runtime API support")
         self._resolve_track(src_track_index, src_track_type)
         dst_track = self._resolve_track(dst_track_index, dst_track_type)
         device = self._get_device(src_track_index, src_device_index, src_track_type)
@@ -4021,7 +4069,7 @@ class AbletonMCP(ControlSurface):
         else:
             max_idx = dst_len - 1 if same_track else dst_len
             if idx < 0 or idx > max_idx:
-                raise IndexError(f"dst_device_index {idx} out of range (-1 or 0..{max_idx})")
+                raise _preflight_error(f"dst_device_index {idx} out of range (-1 or 0..{max_idx})")
             # Live inserts before target_idx in the pre-move list, so moving
             # right within the same track requires +1 to land at final index idx.
             target_idx = idx + 1 if (same_track and idx > src_device_index) else idx
@@ -4045,22 +4093,19 @@ class AbletonMCP(ControlSurface):
         """Insert a new chain into an Instrument/Effect/Drum Rack (Live 12.3+)."""
         rack = self._get_device(track_index, device_index)
         if not getattr(rack, "can_have_chains", False):
-            raise ValueError(f"'{rack.name}' is not a rack")
+            raise _preflight_error(f"'{rack.name}' is not a rack")
         inserter = getattr(rack, "insert_chain", None)
         if not callable(inserter):
-            raise CommandFailure(
-                "insert_rack_chain requires Ableton Live 12.3+ runtime API support",
-                {"may_have_applied": False},
-            )
+            raise _preflight_error("insert_rack_chain requires Ableton Live 12.3+ runtime API support")
         existing_len = len(rack.chains)
         idx = int(chain_index)
         if idx < -1 or idx > existing_len:
-            raise IndexError(f"chain_index {idx} out of range (-1 or 0..{existing_len})")
+            raise _preflight_error(f"chain_index {idx} out of range (-1 or 0..{existing_len})")
         for label, val, hi in (("in_note", in_note, 127), ("out_note", out_note, 127), ("choke_group", choke_group, 16)):
             if val is not None and (type(val) is not int or not 0 <= val <= hi):
-                raise ValueError(f"{label} must be an integer in 0..{hi}")
+                raise _preflight_error(f"{label} must be an integer in 0..{hi}")
         if any(v is not None for v in (in_note, out_note, choke_group)) and not getattr(rack, "can_have_drum_pads", False):
-            raise ValueError(f"'{rack.name}' is not a Drum Rack; in_note/out_note/choke_group require a Drum Rack")
+            raise _preflight_error(f"'{rack.name}' is not a Drum Rack; in_note/out_note/choke_group require a Drum Rack")
         if idx == -1:
             try:
                 chain = inserter()
@@ -4133,31 +4178,31 @@ class AbletonMCP(ControlSurface):
                           preset_name=None, editor_open=None, track_type="track"):
         """Switch a VST/AU PluginDevice preset (by index or name) and/or toggle its editor window."""
         if preset_index is None and preset_name is None and editor_open is None:
-            raise ValueError("Provide preset_index, preset_name, or editor_open")
+            raise _preflight_error("Provide preset_index, preset_name, or editor_open")
         if preset_index is not None and preset_name is not None:
-            raise ValueError("Provide either preset_index or preset_name, not both")
+            raise _preflight_error("Provide either preset_index or preset_name, not both")
         device = self._get_device(track_index, device_index, track_type)
         target_index = None
         if preset_index is not None or preset_name is not None:
             if not hasattr(device, "presets") or not hasattr(device, "selected_preset_index"):
-                raise ValueError(f"'{device.name}' does not expose plugin presets")
+                raise _preflight_error(f"'{device.name}' does not expose plugin presets")
             presets = [str(n) for n in device.presets]
             if preset_name is not None:
                 if not isinstance(preset_name, str) or not preset_name.strip():
-                    raise ValueError("preset_name must be a non-empty string")
+                    raise _preflight_error("preset_name must be a non-empty string")
                 needle = preset_name.strip().casefold()
                 matches = [i for i, n in enumerate(presets) if n.strip().casefold() == needle]
                 if not matches:
                     matches = [i for i, n in enumerate(presets) if needle in n.casefold()]
                 if not matches:
-                    raise ValueError(f"Plugin preset '{preset_name}' not found on '{device.name}'")
+                    raise _preflight_error(f"Plugin preset '{preset_name}' not found on '{device.name}'")
                 target_index = matches[0]
             else:
                 target_index = int(preset_index)
                 if not 0 <= target_index < len(presets):
-                    raise IndexError(f"preset_index {target_index} out of range (0..{len(presets) - 1})")
+                    raise _preflight_error(f"preset_index {target_index} out of range (0..{len(presets) - 1})")
         if editor_open is not None and not hasattr(device, "is_editor_open"):
-            raise ValueError(f"'{device.name}' does not expose is_editor_open")
+            raise _preflight_error(f"'{device.name}' does not expose is_editor_open")
         if target_index is not None:
             device.selected_preset_index = target_index
         if editor_open is not None:

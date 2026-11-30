@@ -26,7 +26,7 @@ GROUP_MODULES = {
 
 _requested = os.environ.get("ABLETON_TOOLSETS", "").strip()
 ENABLED_GROUPS = (
-    list(dict.fromkeys(g.strip() for g in _requested.split(",") if g.strip()))
+    list(dict.fromkeys(g.strip().lower() for g in _requested.split(",") if g.strip()))
     if _requested and _requested.lower() != "all"
     else list(GROUP_MODULES)
 )

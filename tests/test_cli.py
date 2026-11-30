@@ -172,3 +172,47 @@ def test_user_library_override(tmp_path, monkeypatch):
     monkeypatch.setenv("ABLETON_USER_LIBRARY", str(tmp_path))
     assert cli._remote_scripts_dir() == tmp_path / "Remote Scripts"
     assert cli._remote_scripts_dir(tmp_path / "explicit") == tmp_path / "explicit/Remote Scripts"
+    with pytest.raises(ValueError, match="Remote Scripts"):
+        cli._remote_scripts_dir(tmp_path / "Remote Scripts")
+    with pytest.raises(ValueError, match="Remote Scripts"):
+        cli._remote_scripts_dir(tmp_path / "Remote Scripts" / "AbletonMCP")
+
+
+def test_patch_201_crlf_parity_json_hints_and_non_int_protocol(tmp_path, monkeypatch, capsys):
+    cli.install(tmp_path)
+    dest = cli._target(tmp_path)
+    # Windows CRLF copy of the same script still matches install, doctor, and uninstall.
+    crlf_copy = cli._remote_script_source().replace(b"\n", b"\r\n")
+    dest.write_bytes(crlf_copy)
+    assert cli.install(tmp_path) == 0
+    capsys.readouterr()
+
+    # Non-integer bridge_protocol never crashes doctor with TypeError, and JSON carries hint.
+    monkeypatch.setattr(
+        cli,
+        "_probe",
+        lambda: {"tempo": 120, "bridge_version": "1.8.1", "bridge_protocol": "2"},
+    )
+    assert cli.doctor(tmp_path, json_output=True) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["bridge_protocol"] == 1
+    assert payload["installed_script_version"] == __version__
+    assert "Restart Ableton Live" in payload["hint"]
+
+    # Uninstall also accepts a CRLF copy of the matching package script.
+    assert cli.uninstall(tmp_path) == 0
+    capsys.readouterr()
+
+    # Doctor preserves --user-library in its JSON hint when an older official script is on disk.
+    old_200 = b"# old 2.0.0 placeholder\n"
+    monkeypatch.setitem(
+        cli._KNOWN_PREVIOUS_SCRIPT_HASHES,
+        cli.hashlib.sha256(old_200).hexdigest(),
+        "2.0.0",
+    )
+    dest.write_bytes(old_200)
+    assert cli.doctor(tmp_path, json_output=True) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["installed_script_version"] == "2.0.0"
+    assert "--user-library" in payload["hint"] and "--replace" not in payload["hint"]
+    assert cli.install(tmp_path) == 0

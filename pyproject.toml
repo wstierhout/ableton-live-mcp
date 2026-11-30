@@ -1,6 +1,6 @@
 [project]
 name = "mcp-server-ableton-live"
-version = "2.0.0"
+version = "2.0.1"
 description = "Control Ableton Live with 73 consolidated, typed MCP tools for MIDI, devices, arrangement, mixing, AI Ears audio analysis, and offline .als inspection"
 readme = "README.md"
 requires-python = ">=3.10"

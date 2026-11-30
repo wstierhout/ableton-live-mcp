@@ -1,5 +1,51 @@
 # Changelog
 
+## 2.0.1 — 2026-11-30
+
+### Fixed
+
+- **Live 11.0 MIDI editing & reading (`remote_script/__init__.py`)**: `_edit_notes`
+  and `_read_all_notes` now fall back to `Clip.get_notes_extended(...)` when
+  `Clip.get_all_notes_extended()` (added in Live 11.1) is absent, instead of applying
+  the edit and failing during readback.
+- **Bridge dispatch deadline & Live 11 fallback cleanup**: `_process_command` checks
+  the reply deadline before running queued callbacks and respects remaining budget on
+  `response_queue.get(...)`; the `schedule_message` fallback drains pending
+  `on_disconnect` callbacks during `disconnect()`; `start_server()` skips
+  `SO_REUSEADDR` on Windows.
+- **Older-Live compatibility & preflight honesty**:
+  - Fixed stale V1 tool name (`load_instrument_or_effect` → `load_browser_item`) in
+    `_insert_device`'s Live 12.3+ fallback message.
+  - Gated the `device_assembly` handshake capability on runtime `insert_device`
+    availability and added a Live 12.2+ preflight check on `_create_take_lane`.
+  - Marked preflight errors in `_write_midi_clip`, `_create_audio_clip`,
+    `_make_note_spec`, `_replace_all_notes`, `_create_take_lane`, `_insert_device`,
+    `_move_device`, `_insert_rack_chain`, `_set_plugin_state`, pre-send/not-connected
+    errors in `connection.py`, and `ServerClosing` in `execution.py` with
+    `may_have_applied: false`.
+- **Installer, `doctor`, and cross-OS line endings**:
+  - Added `.gitattributes` (`eol=lf`) and LF-normalized Remote Script comparisons and
+    hashes across `cli.py` and `remote_script/__init__.py` so Windows wheels and
+    portable/macOS installs stay byte-compatible.
+  - Added `2.0.0` to `_KNOWN_PREVIOUS_SCRIPT_HASHES` so `2.0.0` users auto-upgrade to
+    `2.0.1` without `--replace`.
+  - `doctor --json` now includes `installed_script_version` and `hint` (preserving
+    `--user-library`), guards against non-integer `bridge_protocol`, and
+    `--user-library` rejects passing a `Remote Scripts` subfolder directly.
+- **Offline `.als` parsing & tool polish**:
+  - `_als_parse.py` now decodes Live's encoded `MainTrack`/`MasterTrack` mixer
+    `TimeSignature/Manual` integer (e.g. `7/8`) and marks `IsEnabled="false"` MIDI
+    notes with `mute: true` so offline `detect_key` ignores muted notes.
+  - `generate_chords(mode="genre")` now forwards `humanize`; `batch_commands`
+    validates `track_index`/`clip_index` on `write_clip_notation` steps with a
+    `ValueError`; `ABLETON_TOOLSETS` matching is case-insensitive; `set_device_parameter`
+    documents that `chain_index`/`chain_device_index` require `track_type='track'`.
+- **Packaging & docs**: included `tests/conftest.py` and `CODE_OF_CONDUCT.md` in
+  `MANIFEST.in` (fixing `pytest` on extracted PyPI sdists); fixed relative PyPI README
+  links and the changelog anchor; corrected the `2.0.0` consolidation count (`156 → 73`
+  tools) and added explicit 1.x/2.0 upgrade notes (including `claude mcp remove` before
+  re-adding in Claude Code).
+
 ## 2.0.0 — 2026-11-30
 
 Live validation targets macOS with Ableton Live 12.4.16; Windows and Live 11
@@ -7,7 +53,7 @@ compatibility code is retained but remains unverified.
 
 ### Upgrading from 1.x
 
-- **Consolidated 2.0 tool surface (166 → 73 tools):** legacy single-property and
+- **Consolidated 2.0 tool surface (156 → 73 tools):** legacy single-property and
   target-split tools were collapsed into cohesive, typed tools (cutting schema token
   overhead ~30% and reducing round-trips via multi-field patches), while keeping all
   Remote Script wire commands intact for `batch_commands`:

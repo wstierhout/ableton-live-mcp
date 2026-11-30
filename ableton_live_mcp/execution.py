@@ -54,13 +54,22 @@ class WorkerMCP(FastMCP):
         async def run(**arguments):
             if getattr(self, "_closing", False):
                 message = "Server is shutting down; no new work was started"
+                error = {
+                    "type": "ServerClosing",
+                    "message": message,
+                    "may_have_applied": False,
+                }
                 return CallToolResult(
                     isError=True,
-                    content=[TextContent(type="text", text=message)],
-                    structuredContent={
-                        "data": {},
-                        "error": {"type": "ServerClosing", "message": message},
-                    },
+                    content=[
+                        TextContent(
+                            type="text",
+                            text=message
+                            + "\n"
+                            + json.dumps(error, ensure_ascii=False, separators=(",", ":")),
+                        )
+                    ],
+                    structuredContent={"data": {}, "error": error},
                 )
             # Construct in an async context (AnyIO selects the running backend).
             if not hasattr(self, "_worker_limit"):

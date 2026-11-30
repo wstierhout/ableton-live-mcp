@@ -1,5 +1,6 @@
-include CHANGELOG.md SECURITY.md CONTRIBUTING.md
+include CHANGELOG.md CODE_OF_CONDUCT.md SECURITY.md CONTRIBUTING.md
 include ableton_live_mcp/_audio_native.c
 include manifest.json server.json glama.json
 include scripts/export_tool_catalog.py
+include tests/conftest.py
 recursive-include tests/fixtures *.xml

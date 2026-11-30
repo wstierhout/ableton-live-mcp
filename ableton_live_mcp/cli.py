@@ -5,7 +5,9 @@ import hashlib
 import json
 import os
 import platform
+import shlex
 import socket
+import subprocess
 import tempfile
 import time
 from importlib import resources
@@ -16,10 +18,11 @@ from .connection import ABLETON_HOST, ABLETON_PORT, UVX_COMMAND
 
 SCRIPT_FOLDER = "AbletonMCP"
 
-# Exact LF-normalized SHA-256 digests of unmodified 1.x Remote Scripts shipped by
-# this project. Matching files upgrade in place (with a .bak backup) without
-# needing --replace; modified or third-party scripts still require --replace.
+# Exact LF-normalized SHA-256 digests of unmodified official Remote Scripts
+# shipped by this project. Matching files upgrade in place (with a .bak backup)
+# without needing --replace; modified or third-party scripts still require --replace.
 _KNOWN_PREVIOUS_SCRIPT_HASHES = {
+    "bccd1759a34dec2c7a40cf5d510154709cad1b2b441a74548d1dcac9e3f6b4a7": "2.0.0",
     "43c56bfe6e1be675546a8e2a2afb47bb89f2f890f2e59931c0fc6307ad0a3f56": "1.8.1",
     "093fea4fc3d354239ba8f721ac5e240272e549a708d0026951dd44fac07424cf": "1.8.0",
     "5c69a51ef5916588820275f16d8f8c6f5746ff23b3ae19c7716c85d1e3ae0ffb": "1.7.2/1.7.3",
@@ -34,22 +37,33 @@ _KNOWN_PREVIOUS_SCRIPT_HASHES = {
 }
 
 
+def _lf(data):
+    return data.replace(b"\r\n", b"\n")
+
+
 def _known_previous_version(data):
-    """Return the release label if *data* is an unmodified official 1.x script."""
-    digest = hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
-    return _KNOWN_PREVIOUS_SCRIPT_HASHES.get(digest)
+    """Return the release label if *data* is an unmodified official prior script."""
+    return _KNOWN_PREVIOUS_SCRIPT_HASHES.get(hashlib.sha256(_lf(data)).hexdigest())
 
 
 def _remote_scripts_dir(user_library=None):
     override = user_library or os.environ.get("ABLETON_USER_LIBRARY")
     if override:
-        return Path(override).expanduser().absolute() / "Remote Scripts"
+        root = Path(os.path.normpath(os.path.abspath(os.path.expanduser(str(override)))))
+        if root.name.casefold() == "remote scripts" or (
+            root.name.casefold() == SCRIPT_FOLDER.casefold()
+            and root.parent.name.casefold() == "remote scripts"
+        ):
+            raise ValueError(
+                "Pass the User Library directory itself, not its 'Remote Scripts' subfolder."
+            )
+        return root / "Remote Scripts"
     base = Path.home() / ("Documents" if platform.system() == "Windows" else "Music")
     return base / "Ableton" / "User Library" / "Remote Scripts"
 
 
 def _remote_script_source():
-    return resources.files(__package__).joinpath("remote_script", "__init__.py").read_bytes()
+    return _lf(resources.files(__package__).joinpath("remote_script", "__init__.py").read_bytes())
 
 
 def _target(user_library=None):
@@ -76,7 +90,7 @@ def install(user_library=None, replace=False):
             "install --user-library '/path/to/User Library'."
         )
     source = _remote_script_source()
-    existing = dest.read_bytes() if dest.exists() else None
+    existing = _lf(dest.read_bytes()) if dest.exists() else None
     if existing == source:
         print(f"Remote Script already matches {__version__}: {dest}")
         return 0
@@ -120,7 +134,7 @@ def uninstall(user_library=None):
     if not dest.exists():
         print("Nothing to remove.")
         return 0
-    if dest.read_bytes() != _remote_script_source():
+    if _lf(dest.read_bytes()) != _remote_script_source():
         raise ValueError(
             "Installed script differs from this package. Refusing to remove it; "
             "review and remove it manually if intended."
@@ -162,23 +176,33 @@ def _probe():
 def doctor(user_library=None, json_output=False):
     dest = _target(user_library)
     source = _remote_script_source()
-    existing = dest.read_bytes() if dest.is_file() else None
+    existing = _lf(dest.read_bytes()) if dest.is_file() else None
+    script_matches = existing == source
+    installed_ver = (
+        __version__
+        if script_matches
+        else (_known_previous_version(existing) if existing is not None else None)
+    )
     report = {
         "package_version": __version__,
         "script_path": str(dest),
         "script_installed": existing is not None,
-        "script_matches_package": existing == source,
+        "script_matches_package": script_matches,
         "expected_sha256": hashlib.sha256(source).hexdigest(),
         "host": ABLETON_HOST,
         "port": ABLETON_PORT,
         "reachable": False,
         "running_script_matches": False,
     }
+    if installed_ver is not None:
+        report["installed_script_version"] = installed_ver
     try:
         live = _probe()
+        raw_proto = live.get("bridge_protocol", 1)
+        proto = raw_proto if type(raw_proto) is int else 1
         running_matches = (
             live.get("bridge_version") == __version__
-            and live.get("bridge_protocol", 1) >= 2
+            and proto >= 2
             and live.get("bridge_sha256") == report["expected_sha256"]
         )
         report.update(
@@ -192,17 +216,51 @@ def doctor(user_library=None, json_output=False):
                 if live.get("bridge_version")
                 else "unknown_or_other_project"
             ),
-            bridge_protocol=live.get("bridge_protocol", 1),
+            bridge_protocol=proto,
             capabilities=live.get("capabilities", []),
-            bridge_update_required=live.get("bridge_protocol", 1) < 2,
+            bridge_update_required=proto < 2,
         )
     except (OSError, ValueError) as exc:
         report["error"] = str(exc)
-    report["ok"] = bool(
-        report["script_matches_package"]
-        and report["reachable"]
-        and report["running_script_matches"]
-    )
+    report["ok"] = bool(script_matches and report["reachable"] and report["running_script_matches"])
+    if not report["ok"]:
+        quoted_lib = (
+            subprocess.list2cmdline([str(user_library)])
+            if platform.system() == "Windows"
+            else shlex.quote(str(user_library))
+        )
+        lib_arg = f" --user-library {quoted_lib}" if user_library else ""
+        if existing is not None and not script_matches:
+            if installed_ver is not None:
+                prefix, flag = f"Installed Remote Script is {installed_ver}. Run", ""
+            else:
+                prefix, flag = (
+                    f"Installed Remote Script does not match {__version__}. Review it, then run",
+                    " --replace",
+                )
+            report["hint"] = (
+                f"{prefix} `{UVX_COMMAND} install{flag}{lib_arg}`, restart Live, and rerun doctor."
+            )
+        elif script_matches and report["reachable"]:
+            running_ver = report.get("running_script_version")
+            if running_ver:
+                report["hint"] = (
+                    f"Installed {__version__} on disk, but Live is still running {running_ver}. "
+                    f"Restart Ableton Live to load {__version__}, then rerun doctor."
+                )
+            else:
+                report["hint"] = (
+                    f"Installed {__version__} on disk, but Live is running an older or other "
+                    f"bridge. Restart Ableton Live to load {__version__} and confirm no other "
+                    "Control Surface uses this port, then rerun doctor."
+                )
+        else:
+            report["hint"] = (
+                f"Run `{UVX_COMMAND} install{lib_arg}` (review --replace if another script "
+                "exists), restart Live, select AbletonMCP in Control Surface settings and "
+                "dismiss modal dialogs. A script from another project or older release cannot "
+                "pass the running-version check."
+            )
     if json_output:
         print(json.dumps(report, indent=2))
     else:
@@ -220,38 +278,7 @@ def doctor(user_library=None, json_output=False):
             live_ver = report.get("live_version")
             live_suffix = f", Live {live_ver}" if live_ver else ""
             print(f"  Running bridge: {running_ver} (protocol {proto}{live_suffix})")
-        if report["ok"]:
-            print("All good.")
-        elif existing is not None and not report["script_matches_package"]:
-            known_old = _known_previous_version(existing)
-            if known_old is not None:
-                prefix, flag = f"Installed Remote Script is {known_old}. Run", ""
-            else:
-                prefix, flag = (
-                    f"Installed Remote Script does not match {__version__}. Review it, then run",
-                    " --replace",
-                )
-            print(f"{prefix} `{UVX_COMMAND} install{flag}`, restart Live, and rerun doctor.")
-        elif report["script_matches_package"] and report["reachable"]:
-            running_ver = report.get("running_script_version")
-            if running_ver:
-                print(
-                    f"Installed {__version__} on disk, but Live is still running {running_ver}. "
-                    f"Restart Ableton Live to load {__version__}, then rerun doctor."
-                )
-            else:
-                print(
-                    f"Installed {__version__} on disk, but Live is running an older or other "
-                    f"bridge. Restart Ableton Live to load {__version__} and confirm no other "
-                    "Control Surface uses this port, then rerun doctor."
-                )
-        else:
-            print(
-                "Check the User Library path, install the matching script (review --replace), "
-                "restart Live, select AbletonMCP and dismiss modal dialogs. "
-                "A script from another project or older release cannot pass the "
-                "running-version check."
-            )
+        print("All good." if report["ok"] else report["hint"])
     return 0 if report["ok"] else 1
 
 
