@@ -85,6 +85,10 @@ AutomationPoints = Annotated[
         description="Ordered native breakpoints: time/value and optional positive duration in beats.",
     ),
 ]
+AutomationSendIndex = Annotated[
+    int | None,
+    Field(ge=0, description="Track send (0 = Return A), instead of device_index and parameter."),
+]
 AutomationMode = Literal["points", "ramp"]
 RampStepLength = Annotated[float, Field(strict=True, allow_inf_nan=False, gt=0, le=4)]
 
@@ -93,13 +97,19 @@ RampStepLength = Annotated[float, Field(strict=True, allow_inf_nan=False, gt=0, 
 def write_automation(
     track_index: TrackIndex,
     clip_index: ClipIndex,
-    device_index: DeviceIndex,
-    parameter: DeviceParameter,
+    device_index: DeviceIndex | None = None,
+    parameter: DeviceParameter | None = None,
+    *,
     points: AutomationPoints,
     mode: AutomationMode = "points",
     step_length: RampStepLength = 0.0625,
+    send_index: AutomationSendIndex = None,
 ) -> dict:
     """Replace a Session clip's parameter envelope with bounded steps or a ramp.
+
+    Target EITHER a device parameter (device_index and parameter) OR one of the
+    track's sends (send_index). Send values are native, as in set_send, not dB;
+    read_automation returns their range and display text.
 
     Times are beats from clip start; values use the native min/max from
     get_device_parameters. In points mode, omitted duration holds until the next
@@ -125,19 +135,22 @@ def write_automation(
     """
     conn = get_ableton_connection()
     conn.require_capability("automation_v2")
+    if send_index is not None:
+        conn.require_capability("send_automation")
     if points and points[0].get("time") == 0:
         conn.require_capability("automation_zero_boundary")
     return conn.send_command(
         "write_automation",
-        {
-            "track_index": track_index,
-            "clip_index": clip_index,
-            "device_index": device_index,
-            "parameter": parameter,
-            "points": points,
-            "mode": mode,
-            "step_length": step_length,
-        },
+        params(
+            track_index=track_index,
+            clip_index=clip_index,
+            device_index=device_index,
+            parameter=parameter,
+            send_index=send_index,
+            points=points,
+            mode=mode,
+            step_length=step_length,
+        ),
     )
 
 
@@ -145,14 +158,17 @@ def write_automation(
 def read_automation(
     track_index: TrackIndex,
     clip_index: ClipIndex,
-    device_index: DeviceIndex,
-    parameter: DeviceParameter,
+    device_index: DeviceIndex | None = None,
+    parameter: DeviceParameter | None = None,
     times: Annotated[list[AutomationNumber], Field(min_length=1, max_length=1024)] | None = None,
     start: Annotated[float, Field(strict=True, allow_inf_nan=False, ge=0)] | None = None,
     end: Annotated[float, Field(strict=True, allow_inf_nan=False, ge=0)] | None = None,
     step: Annotated[float, Field(strict=True, allow_inf_nan=False, gt=0)] | None = None,
+    send_index: AutomationSendIndex = None,
 ) -> dict:
     """Read a Session clip envelope without creating or changing it.
+
+    Target device_index and parameter, OR send_index for a track send.
 
     Choose explicit times OR a start/end/step grid (defaults 0 to clip
     end, every beat); end is included only when aligned with the grid. At most
@@ -165,6 +181,8 @@ def read_automation(
     """
     conn = get_ableton_connection()
     conn.require_capability("automation_readback")
+    if send_index is not None:
+        conn.require_capability("send_automation")
     return conn.send_command(
         "read_automation",
         params(
@@ -172,6 +190,7 @@ def read_automation(
             clip_index=clip_index,
             device_index=device_index,
             parameter=parameter,
+            send_index=send_index,
             times=times,
             start=start,
             end=end,
@@ -184,22 +203,29 @@ def read_automation(
 def clear_automation(
     track_index: TrackIndex,
     clip_index: ClipIndex,
-    device_index: DeviceIndex,
-    parameter: DeviceParameter,
+    device_index: DeviceIndex | None = None,
+    parameter: DeviceParameter | None = None,
+    send_index: AutomationSendIndex = None,
 ) -> dict:
-    """Delete one device parameter's entire automation envelope from a clip.
+    """Delete one device parameter's or send's entire automation envelope from a clip.
+
+    Target device_index and parameter, OR send_index for a track send.
 
     Resolve the device and parameter with get_device_parameters first. This
     removes every automation point for that parameter, not a time range; manual
     parameter state remains. Use write_automation to replace the envelope with
     new points, or undo immediately to recover an accidental clear.
     """
-    return get_ableton_connection().send_command(
+    conn = get_ableton_connection()
+    if send_index is not None:
+        conn.require_capability("send_automation")
+    return conn.send_command(
         "clear_automation",
-        {
-            "track_index": track_index,
-            "clip_index": clip_index,
-            "device_index": device_index,
-            "parameter": parameter,
-        },
+        params(
+            track_index=track_index,
+            clip_index=clip_index,
+            device_index=device_index,
+            parameter=parameter,
+            send_index=send_index,
+        ),
     )
