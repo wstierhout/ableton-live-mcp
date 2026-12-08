@@ -270,18 +270,23 @@ def create_locator(time: ArrangementBeat, name: OptionalDisplayName = None) -> d
 
 @mcp.tool(annotations=ToolAnnotations(destructiveHint=False))
 def manage_scene(
-    action: Literal["create", "fire", "rename", "duplicate", "capture_and_insert"],
+    action: Literal["create", "fire", "rename", "duplicate", "capture_and_insert", "color"],
     scene_index: SceneIndex | None = None,
     index: Annotated[
         int, Field(ge=-1, description="Insert index for action='create' (-1 appends).")
     ] = -1,
     name: OptionalDisplayName = None,
+    color_index: Annotated[
+        int | None, Field(ge=0, le=69, description="Live palette color for action='color'.")
+    ] = None,
 ) -> dict:
-    """Create, launch, rename, duplicate, or capture playing clips into a Session scene.
+    """Create, launch, rename, color, duplicate, or capture playing clips into a Session scene.
 
     - create: inserts an empty scene at `index` (-1 appends); optionally pass `name`.
     - fire / duplicate: requires `scene_index`.
     - rename: requires `scene_index` and `name`.
+    - color: requires `scene_index` and `color_index` (0-69, Live's palette).
+      Colors only the scene, not its clips.
     - capture_and_insert: snapshots currently playing Session clips into a new scene.
     Use delete_scene to remove a scene."""
     conn = get_ableton_connection()
@@ -299,6 +304,12 @@ def manage_scene(
         return conn.send_command("fire_scene", {"scene_index": scene_index})
     if action == "duplicate":
         return conn.send_command("duplicate_scene", {"scene_index": scene_index})
+    if action == "color":
+        if color_index is None:
+            raise ValueError("action='color' requires `color_index`")
+        return conn.send_command(
+            "set_scene_color", {"scene_index": scene_index, "color_index": color_index}
+        )
     if not name:
         raise ValueError("action='rename' requires `name`")
     return conn.send_command("set_scene_name", {"scene_index": scene_index, "name": name})
