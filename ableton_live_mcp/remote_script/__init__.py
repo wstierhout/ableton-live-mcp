@@ -976,6 +976,7 @@ class AbletonMCP(ControlSurface):
         "fire_scene": lambda s, p: s._fire_scene(s._req(p, "scene_index")),
         "set_scene_name": lambda s, p: s._set_scene_name(s._req(p, "scene_index"), s._req(p, "name")),
         "create_scene": lambda s, p: s._create_scene(p.get("index", -1)),
+        "set_scene_color": lambda s, p: s._set_scene_color(s._req(p, "scene_index"), s._req(p, "color_index")),
         "set_tempo": lambda s, p: s._set_tempo(s._req(p, "tempo")),
         "set_time_signature": lambda s, p: s._set_time_signature(p.get("numerator", 4), p.get("denominator", 4)),
         "set_loop": lambda s, p: s._set_loop(p.get("start", 0.0), p.get("length", 16.0), p.get("enabled", True)),
@@ -2425,6 +2426,15 @@ class AbletonMCP(ControlSurface):
         scene = self._get_scene(scene_index)
         scene.name = name
         return {"name": scene.name}
+
+    def _set_scene_color(self, scene_index, color_index):
+        try:
+            scene = self._get_scene(scene_index)
+            ci = self._validate_color(color_index)
+        except Exception as exc:
+            raise CommandFailure(str(exc), {"may_have_applied": False})
+        scene.color_index = ci
+        return {"scene_index": scene_index, "color_index": scene.color_index}
 
     # -- transport / meter / loop --
     def _set_time_signature(self, numerator, denominator):
