@@ -991,8 +991,8 @@ class AbletonMCP(ControlSurface):
         "set_return_device_parameter": lambda s, p: s._set_device_parameter(s._req(p, "return_index"), s._req(p, "device_index"), s._req(p, "parameter"), s._req(p, "value"), track_type="return"),
         "set_master_device_parameter": lambda s, p: s._set_device_parameter(0, s._req(p, "device_index"), s._req(p, "parameter"), s._req(p, "value"), track_type="master"),
         "set_device_enabled": lambda s, p: s._set_device_enabled(s._req(p, "track_index"), s._req(p, "device_index"), p.get("enabled", True), track_type=p.get("track_type", "track")),
-        "write_automation": lambda s, p: s._write_automation(s._req(p, "track_index"), s._req(p, "clip_index"), s._req(p, "device_index"), s._req(p, "parameter"), s._req(p, "points"), p.get("mode", "points"), p.get("step_length", AUTOMATION_RAMP_STEP)),
-        "clear_automation": lambda s, p: s._clear_automation(s._req(p, "track_index"), s._req(p, "clip_index"), s._req(p, "device_index"), s._req(p, "parameter")),
+        "write_automation": lambda s, p: s._write_automation(s._req(p, "track_index"), s._req(p, "clip_index"), p.get("device_index"), p.get("parameter"), s._req(p, "points"), p.get("mode", "points"), p.get("step_length", AUTOMATION_RAMP_STEP), send_index=p.get("send_index")),
+        "clear_automation": lambda s, p: s._clear_automation(s._req(p, "track_index"), s._req(p, "clip_index"), p.get("device_index"), p.get("parameter"), send_index=p.get("send_index")),
         "switch_to_arrangement_view": lambda s, p: s._switch_to_arrangement_view(),
         "set_current_song_time": lambda s, p: s._set_current_song_time(p.get("time", 0.0)),
         "duplicate_session_clip_to_arrangement": lambda s, p: s._duplicate_session_clip_to_arrangement(s._req(p, "track_index"), s._req(p, "clip_index"), s._req(p, "destination_time")),
@@ -1083,7 +1083,7 @@ class AbletonMCP(ControlSurface):
         "get_device_routing": lambda s, p: s._get_device_routing(s._req(p, "track_index"), s._req(p, "device_index")),
         "get_plugin_info": lambda s, p: s._get_plugin_info(s._req(p, "track_index"), s._req(p, "device_index"), p.get("track_type", "track")),
         "get_scale_info": lambda s, p: s._get_scale_info(),
-        "read_automation": lambda s, p: s._read_automation(s._req(p, "track_index"), s._req(p, "clip_index"), s._req(p, "device_index"), s._req(p, "parameter"), p.get("times"), p.get("start"), p.get("end"), p.get("step")),
+        "read_automation": lambda s, p: s._read_automation(s._req(p, "track_index"), s._req(p, "clip_index"), p.get("device_index"), p.get("parameter"), p.get("times"), p.get("start"), p.get("end"), p.get("step"), send_index=p.get("send_index")),
     }
 
     # One merged lookup view; the two source dicts document intent.
@@ -1325,7 +1325,7 @@ class AbletonMCP(ControlSurface):
             "capabilities": ["batch_preflight", "confirmed_transport", "confirmed_locator",
                              "automation_v2", "automation_readback", "chain_display_values", "operation_receipts", "stable_track_guards", "bulk_session_notes",
                              "bounded_batch_undo", "recording_sample_bounds", "write_midi_clip",
-                             "chain_device_parameters", "unified_device_targets"],
+                             "chain_device_parameters", "unified_device_targets", "send_automation"],
         }
         sample_track = self._song.tracks[0] if self._song.tracks else getattr(self._song, "master_track", None)
         if callable(getattr(sample_track, "insert_device", None)):
@@ -2239,6 +2239,27 @@ class AbletonMCP(ControlSurface):
         raise ValueError(f"Parameter not found: {parameter}{hint}")
 
     @staticmethod
+    def _check_automation_target(device_index, parameter, send_index):
+        if send_index is None:
+            if device_index is None or parameter is None:
+                raise ValueError("Missing required parameter: device_index and parameter, or send_index")
+        elif device_index is not None or parameter is not None:
+            raise ValueError("Use either send_index or device_index and parameter, not both")
+
+    def _automation_target(self, track_index, device_index, parameter, send_index):
+        """Return (parameter object, result labels) for a device parameter or a send."""
+        self._check_automation_target(device_index, parameter, send_index)
+        if send_index is None:
+            device = self._get_device(track_index, device_index)
+            param = self._resolve_parameter(device, parameter)
+            return param, {"parameter": param.name, "device": device.name}
+        sends = self._get_track(track_index).mixer_device.sends
+        if type(send_index) is not int or not 0 <= send_index < len(sends):
+            raise IndexError("Send index out of range")
+        param = sends[send_index]
+        return param, {"parameter": param.name, "send_index": send_index}
+
+    @staticmethod
     def _automation_clip_end(clip):
         # end_marker is the authoritative clip boundary. loop_end and length
         # are fallbacks for older proxies, not reasons to extend past it.
@@ -2252,11 +2273,10 @@ class AbletonMCP(ControlSurface):
         raise ValueError("Cannot determine the clip's finite end")
 
     def _write_automation(self, track_index, clip_index, device_index, parameter, points,
-                          mode="points", step_length=AUTOMATION_RAMP_STEP):
+                          mode="points", step_length=AUTOMATION_RAMP_STEP, send_index=None):
         try:
             clip = self._get_clip(track_index, clip_index)
-            device = self._get_device(track_index, device_index)
-            param = self._resolve_parameter(device, parameter)
+            param, target = self._automation_target(track_index, device_index, parameter, send_index)
             steps = _automation_steps(points, mode, step_length, self._automation_clip_end(clip),
                                       (float(param.min), float(param.max)))
             if not steps:
@@ -2323,7 +2343,7 @@ class AbletonMCP(ControlSurface):
                     settled = abs(observed - start_value) <= tolerance
                 except Exception as exc:
                     readback_error = str(exc)
-            result = {"parameter": param.name, "device": device.name, "mode": mode,
+            result = {**target, "mode": mode,
                       "point_count": len(points), "step_count": len(steps),
                       "start_value_set": None, "start_value_requested": start_value,
                       "start_settled": settled, "boundary_lead_beats": boundary_lead,
@@ -2345,12 +2365,11 @@ class AbletonMCP(ControlSurface):
                 self._song.end_undo_step()
 
     def _read_automation(self, track_index, clip_index, device_index, parameter,
-                         times=None, start=None, end=None, step=None):
+                         times=None, start=None, end=None, step=None, send_index=None):
         clip = self._get_clip(track_index, clip_index)
-        device = self._get_device(track_index, device_index)
-        param = self._resolve_parameter(device, parameter)
+        param, target = self._automation_target(track_index, device_index, parameter, send_index)
         requested = _automation_sample_times(times, start, end, step, self._automation_clip_end(clip))
-        result = {"parameter": param.name, "device": device.name,
+        result = {**target,
                   "min": float(param.min), "max": float(param.max), "current_value": float(param.value)}
         env = clip.automation_envelope(param)
         if env is None:
@@ -2371,11 +2390,10 @@ class AbletonMCP(ControlSurface):
         return result
 
 
-    def _clear_automation(self, track_index, clip_index, device_index, parameter):
+    def _clear_automation(self, track_index, clip_index, device_index, parameter, send_index=None):
         try:
             clip = self._get_clip(track_index, clip_index)
-            device = self._get_device(track_index, device_index)
-            param = self._resolve_parameter(device, parameter)
+            param, _ = self._automation_target(track_index, device_index, parameter, send_index)
         except Exception as exc:
             raise CommandFailure(str(exc), {"may_have_applied": False})
         clip.clear_envelope(param)
@@ -2861,6 +2879,9 @@ class AbletonMCP(ControlSurface):
                 _automation_sample_times(params.get("times"), params.get("start"), params.get("end"), params.get("step"))
         else:
             self._validate_batch_values(params, ctype=ctype)
+        if automation or ctype == "clear_automation":
+            self._check_automation_target(params.get("device_index"), params.get("parameter"),
+                                          params.get("send_index"))
         # Bind exactly the same dispatch lambda as execution, but to a probe
         # whose methods have no Live access. Required-argument checks cannot drift.
         probe = _ProbeParams(params)

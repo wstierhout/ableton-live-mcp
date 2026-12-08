@@ -360,6 +360,13 @@ def batch_commands(
                 compiled_commands.append(command)
                 continue
             name = command.get("type")
+            step_params = command.get("params")
+            if (
+                name in ("write_automation", "read_automation", "clear_automation")
+                and isinstance(step_params, dict)
+                and step_params.get("send_index") is not None
+            ):
+                conn.require_capability("send_automation")
             if name == "write_automation":
                 conn.require_capability("automation_v2")
             elif name == "read_automation":
