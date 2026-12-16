@@ -1022,7 +1022,7 @@ class AbletonMCP(ControlSurface):
         "set_track_monitoring": lambda s, p: s._set_track_monitoring(s._req(p, "track_index"), s._req(p, "state")),
         "clip_op": lambda s, p: s._clip_op(s._req(p, "track_index"), s._req(p, "clip_index"), s._req(p, "op"), p.get("params")),
         "set_clip_signature": lambda s, p: s._set_clip_signature(s._req(p, "track_index"), s._req(p, "clip_index"), s._req(p, "numerator"), s._req(p, "denominator")),
-        "set_chain_device_parameter": lambda s, p: s._set_chain_device_parameter(s._req(p, "track_index"), s._req(p, "device_index"), s._req(p, "chain_index"), s._req(p, "chain_device_index"), s._req(p, "parameter"), s._req(p, "value")),
+        "set_chain_device_parameter": lambda s, p: s._set_chain_device_parameter(s._req(p, "track_index"), s._req(p, "device_index"), s._req(p, "chain_index"), s._req(p, "chain_device_index"), s._req(p, "parameter"), s._req(p, "value"), track_type=p.get("track_type", "track")),
         "set_drum_pad": lambda s, p: s._set_drum_pad(s._req(p, "track_index"), s._req(p, "device_index"), s._req(p, "note"), {k: p[k] for k in ("mute", "solo", "name") if k in p}),
         "rack_variation": lambda s, p: s._rack_variation(s._req(p, "track_index"), s._req(p, "device_index"), s._req(p, "action"), p.get("index")),
         "set_crossfader": lambda s, p: s._set_crossfader(s._req(p, "value")),
@@ -1076,7 +1076,7 @@ class AbletonMCP(ControlSurface):
         "get_locators": lambda s, p: s._get_locators(),
         "get_track_routing": lambda s, p: s._get_track_routing(s._req(p, "track_index")),
         "get_clip_info": lambda s, p: s._get_clip_info(s._req(p, "track_index"), s._req(p, "clip_index")),
-        "get_rack_chains": lambda s, p: s._get_rack_chains(s._req(p, "track_index"), s._req(p, "device_index")),
+        "get_rack_chains": lambda s, p: s._get_rack_chains(s._req(p, "track_index"), s._req(p, "device_index"), p.get("track_type", "track")),
         "get_drum_pads": lambda s, p: s._get_drum_pads(s._req(p, "track_index"), s._req(p, "device_index")),
         "get_session_snapshot": lambda s, p: s._get_session_snapshot(),
         "get_group_info": lambda s, p: s._get_group_info(s._req(p, "track_index")),
@@ -1325,7 +1325,7 @@ class AbletonMCP(ControlSurface):
             "capabilities": ["batch_preflight", "confirmed_transport", "confirmed_locator",
                              "automation_v2", "automation_readback", "chain_display_values", "operation_receipts", "stable_track_guards", "bulk_session_notes",
                              "bounded_batch_undo", "recording_sample_bounds", "write_midi_clip",
-                             "chain_device_parameters", "unified_device_targets"],
+                             "chain_device_parameters", "unified_device_targets", "unified_chain_targets"],
         }
         sample_track = self._song.tracks[0] if self._song.tracks else getattr(self._song, "master_track", None)
         if callable(getattr(sample_track, "insert_device", None)):
@@ -3894,8 +3894,8 @@ class AbletonMCP(ControlSurface):
         return {"signature": f"{numerator}/{denominator}"}
 
     # ── additional commands ──
-    def _get_rack_chains(self, track_index, device_index):
-        device = self._get_device(track_index, device_index)
+    def _get_rack_chains(self, track_index, device_index, track_type="track"):
+        device = self._get_device(track_index, device_index, track_type)
         if not getattr(device, "can_have_chains", False):
             raise Exception(f"'{device.name}' is not a rack")
         chains = []
@@ -3921,10 +3921,10 @@ class AbletonMCP(ControlSurface):
         return devices[chain_device_index]
 
     def _set_chain_device_parameter(self, track_index, device_index, chain_index,
-                                    chain_device_index, parameter, value):
+                                    chain_device_index, parameter, value, track_type="track"):
         try:
             device = self._get_chain_device(
-                track_index, device_index, chain_index, chain_device_index
+                track_index, device_index, chain_index, chain_device_index, track_type
             )
         except Exception as exc:
             raise CommandFailure(str(exc), {"may_have_applied": False})

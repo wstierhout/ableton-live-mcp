@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Devices inside a rack on the Master or a return are now reachable.**
+  `set_device_parameter` (with `chain_index` + `chain_device_index`) and `get_rack_info`
+  accept `track_type='master'` / `'return'`; the Remote Script's `set_chain_device_parameter`
+  and `get_rack_chains` take a `track_type`. Before, a mastering rack on the Master could be
+  read (`get_device_parameters`) but its inner devices could not be listed, enabled or
+  changed. New handshake capability `unified_chain_targets`; an older bridge gets a clear
+  "capability missing" error instead of a silent miss. Regular-track behaviour is unchanged.
+
 ## 2.0.1 — 2026-11-30
 
 ### Fixed

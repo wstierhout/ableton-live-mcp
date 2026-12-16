@@ -1915,3 +1915,85 @@ def test_patch_201_live11_notes_deadline_fallback_and_preflight(bridge, bridge_m
     bridge._schedule_main(lambda: None, on_disconnect=lambda: disconnected.append(True))
     bridge.disconnect()
     assert disconnected == [True]
+
+
+def test_rack_chain_devices_on_master_and_return(bridge, bridge_connection, monkeypatch):
+    """A rack on the Master or a return exposes its inner devices like one on a track.
+
+    Inner devices are bypassed with their own `Device On` parameter; before this, the
+    chain commands only resolved regular track indexes, so a mastering rack on the
+    Master could be read as a whole but never reached.
+    """
+    from ableton_live_mcp.tools import devices as device_tools
+
+    class Param:
+        def __init__(self, name, value):
+            self.name = name
+            self.value = value
+            self.min = 0.0
+            self.max = 1.0
+            self.is_quantized = True
+            self.is_enabled = True
+            self.automation_state = 0
+
+        def str_for_value(self, value):
+            return "On" if value else "Off"
+
+    def rack_with(*names):
+        inner = [SimpleNamespace(name=n, parameters=[Param("Device On", 0.0)]) for n in names]
+        return SimpleNamespace(
+            name="Mastering rack",
+            can_have_chains=True,
+            parameters=[Param("Device On", 1.0)],
+            chains=[SimpleNamespace(name="Chain", devices=inner)],
+        ), inner
+
+    master_rack, master_inner = rack_with("SSL Bus", "Weiss DS1")
+    return_rack, return_inner = rack_with("Reverb Tail")
+    bridge._song.tracks = []
+    bridge._song.master_track.devices = [master_rack]
+    bridge._song.return_tracks = [SimpleNamespace(devices=[return_rack])]
+    monkeypatch.setattr(device_tools, "get_ableton_connection", lambda: bridge_connection)
+
+    info = device_tools.get_rack_info(track_index=0, device_index=0, track_type="master")
+    assert [d["name"] for d in info["chains"][0]["devices"]] == ["SSL Bus", "Weiss DS1"]
+
+    result = device_tools.set_device_parameter(
+        track_index=0,
+        device_index=0,
+        parameter="Device On",
+        value=1,
+        track_type="master",
+        chain_index=0,
+        chain_device_index=1,
+    )
+    assert result["device"] == "Weiss DS1"
+    assert master_inner[1].parameters[0].value == 1.0
+    assert master_inner[0].parameters[0].value == 0.0  # the neighbour is untouched
+
+    device_tools.set_device_parameter(
+        track_index=0,
+        device_index=0,
+        parameter="Device On",
+        value=1,
+        track_type="return",
+        chain_index=0,
+        chain_device_index=0,
+    )
+    assert return_inner[0].parameters[0].value == 1.0
+
+    # Regular tracks behave as before, and an out-of-range chain device is reported.
+    with pytest.raises(Exception, match="Chain device index out of range"):
+        device_tools.set_device_parameter(
+            track_index=0,
+            device_index=0,
+            parameter="Device On",
+            value=1,
+            track_type="master",
+            chain_index=0,
+            chain_device_index=9,
+        )
+    with pytest.raises(ValueError, match="drum_pads"):
+        device_tools.get_rack_info(
+            track_index=0, device_index=0, kind="drum_pads", track_type="master"
+        )

@@ -155,8 +155,6 @@ def _device_param_command(
     if isinstance(value, (int, float)) and not math.isfinite(value):
         raise ValueError("Parameter value must be finite")
     if chain_index is not None:
-        if track_type != "track":
-            raise ValueError("chain_index/chain_device_index require track_type='track'")
         needs_chain_display = False
         if isinstance(value, str):
             try:
@@ -166,18 +164,17 @@ def _device_param_command(
             else:
                 if not math.isfinite(native):
                     raise ValueError("Parameter value must be finite")
-        return (
-            "set_chain_device_parameter",
-            {
-                "track_index": track_index,
-                "device_index": device_index,
-                "chain_index": chain_index,
-                "chain_device_index": chain_device_index,
-                "parameter": parameter,
-                "value": value,
-            },
-            needs_chain_display,
-        )
+        chain_payload = {
+            "track_index": track_index,
+            "device_index": device_index,
+            "chain_index": chain_index,
+            "chain_device_index": chain_device_index,
+            "parameter": parameter,
+            "value": value,
+        }
+        if track_type != "track":
+            chain_payload["track_type"] = track_type
+        return ("set_chain_device_parameter", chain_payload, needs_chain_display)
     if track_type == "return":
         return (
             "set_return_device_parameter",
@@ -235,7 +232,9 @@ def set_device_parameter(
     ranges (clamped); strings accept display units ('250 Hz', '-3 dB', '90 ms',
     '0.3 x', '4:1', '25L', 'C', '-12 st') or exact labels ('Off', enum items).
     Pass `chain_index` + `chain_device_index` from get_rack_info for nested rack
-    devices (`track_type='track'` only). `track_index` is ignored when `track_type='master'`."""
+    devices, on a track, return, or Master (a rack's inner devices are enabled or
+    bypassed with the `Device On` parameter). `track_index` is ignored when
+    `track_type='master'`."""
     if (chain_index is None) != (chain_device_index is None):
         raise ValueError("Pass both chain_index and chain_device_index to target a chain device")
     if values is not None:
@@ -268,6 +267,8 @@ def set_device_parameter(
         for param_key, param_val in items
     ]
     conn = get_ableton_connection()
+    if chain_index is not None and track_type != "track":
+        conn.require_capability("unified_chain_targets")
     if any(needs_cap for _, _, needs_cap in built):
         conn.require_capability("chain_display_values")
     if values is None:
@@ -313,13 +314,21 @@ def get_rack_info(
     track_index: TrackIndex,
     device_index: DeviceIndex,
     kind: Literal["chains", "drum_pads", "both"] = "chains",
+    track_type: TrackType = "track",
 ) -> dict:
     """Inspect an Instrument/Effect/Drum Rack's chains (and nested devices) and/or occupied drum pads.
 
     Use the returned `chain_index` and `chain_device_index` with
-    get_device_parameters / set_device_parameter, or pad notes with set_drum_pad."""
+    get_device_parameters / set_device_parameter, or pad notes with set_drum_pad.
+    `track_type` ('track', 'return' or 'master') selects where the rack lives;
+    `track_index` is ignored for 'master'. Drum pads are only read on regular tracks."""
     conn = get_ableton_connection()
     payload = {"track_index": track_index, "device_index": device_index}
+    if track_type != "track":
+        if kind != "chains":
+            raise ValueError("drum_pads are only available with track_type='track'")
+        conn.require_capability("unified_chain_targets")
+        payload["track_type"] = track_type
     if kind == "chains":
         return conn.send_command("get_rack_chains", payload)
     if kind == "drum_pads":

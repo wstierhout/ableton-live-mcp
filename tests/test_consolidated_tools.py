@@ -251,6 +251,27 @@ def test_tracks_and_devices_unified_targets_and_multi_field_patch(monkeypatch):
     ]
     assert calls[3][1]["track_type"] == "master"
     assert calls[4][1]["track_type"] == "return"
+
+    # Rack chain devices on Master/return carry track_type; regular tracks do not.
+    calls.clear()
+    devices.set_device_parameter(
+        0, 1, "Device On", 1, track_type="master", chain_index=0, chain_device_index=2
+    )
+    devices.set_device_parameter(
+        1, 0, "Mix", 0.5, track_type="return", chain_index=0, chain_device_index=0
+    )
+    devices.get_rack_info(0, 1, track_type="master")
+    devices.get_rack_info(3, 0)
+    assert [c[0] for c in calls] == [
+        "set_chain_device_parameter",
+        "set_chain_device_parameter",
+        "get_rack_chains",
+        "get_rack_chains",
+    ]
+    assert calls[0][1]["track_type"] == "master" and calls[0][1]["chain_device_index"] == 2
+    assert calls[1][1]["track_type"] == "return"
+    assert calls[2][1]["track_type"] == "master"
+    assert "track_type" not in calls[3][1]
     assert "devices" in device_kb.describe_device()
 
 
@@ -359,7 +380,7 @@ def test_set_device_parameter_values_batch_and_load_browser_item_device_index(mo
         {"values": {"  ": 0.5}},
         {"values": {"Mix": float("nan")}},
         {"values": {"Mix": True}},
-        {"track_type": "return", "chain_index": 0, "chain_device_index": 0, "values": {"Mix": 0.5}},
+        {"chain_index": 0, "values": {"Mix": 0.5}},
     ):
         with pytest.raises(ValueError):
             devices.set_device_parameter(0, 0, **bad_kwargs)
